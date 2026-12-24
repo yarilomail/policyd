@@ -26,4 +26,5 @@ COPY --from=builder /build/yarilo-policyd .
 USER 65534:65534
 EXPOSE 12341/tcp 8081/tcp
 
-CMD ["/app/yarilo-policyd"]
+# ENTRYPOINT, not CMD: the chart gives only args, which replace CMD.
+ENTRYPOINT ["/app/yarilo-policyd"]
