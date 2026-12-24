@@ -8,7 +8,8 @@
 ## The report prints the tag that runs:
 ##   kubectl -n yarilo-relay get deploy policyd -o jsonpath='{.spec.template.spec.containers[0].image}'
 ##
-## Made outside git, once, in yarilo-relay; no value is in this file.
+## Made outside git by hack/stand/secrets.sh, in yarilo-relay; no value is in
+## this file.
 ## Secret                           key       holds
 ##   policyd-redis-password           password  the password of the Redis of the stand
 ##   policyd-redis-sentinel-password  password  the password of the Sentinel user sentinel

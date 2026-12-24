@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Makes the three Secrets of policyd on the stand, in yarilo-relay:
+#   policyd-redis-password           key password  copy of the Redis password (redis/redis-password)
+#   policyd-redis-sentinel-password  key password  copy of the Sentinel password (redis/valkey-sentinel)
+#   policyd-sql                      key dsn       DSN of the read-only database user policyd
+# and, for the step in yarilo that creates that user:
+#   db/policyd-db-user               key password  the password of the database user policyd
+#
+# No value is on the screen, in an argument, in the shell history, in a log or
+# in a file: each value goes in a pipe from one command to the next, and the
+# script prints only the names of the Secrets and their keys. When a step
+# fails, the script prints the name of the step, never the input or the
+# error text of the command.
+#
+# The password of the database user is made once. When policyd-sql and
+# db/policyd-db-user exist, the script keeps them; when only one of them
+# exists, it stops.
+#
+# Usage:
+#   KUBECONFIG=~/.kube/ihorru-sbox-nc.yaml bash hack/stand/secrets.sh
+#
+# A source Secret with more than one key needs the key named:
+#   REDIS_SRC_KEY=<key> SENTINEL_SRC_KEY=<key>
+#
+# Needs kubectl, jq and openssl.
+set -euo pipefail
+
+NS=yarilo-relay
+DB_NS=db
+DSN_HOST="mysql.db.svc.cluster.local:3306"
+DSN_DB=yarilo
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+k() { kubectl "$@"; }
+
+# exists <namespace> <name>: true when the Secret exists. Reads only its name.
+exists() { k -n "$1" get secret "$2" -o name >/dev/null 2>&1; }
+
+# keys_of <namespace> <name>: the key names of a Secret, comma-joined. No value.
+keys_of() {
+  k -n "$1" get secret "$2" -o json 2>/dev/null | jq -r '.data // {} | keys | join(",")' 2>/dev/null
+}
+
+# copy <src namespace> <src name> <src key or empty> <dst name>: the value of
+# the source key goes to <dst name>, key password, in yarilo-relay.
+copy() {
+  local sns=$1 sname=$2 skey=$3 dname=$4 keys
+  exists "$sns" "$sname" || fail "$dname: source Secret $sns/$sname not found"
+  keys=$(keys_of "$sns" "$sname") || fail "$dname: cannot read the key names of $sns/$sname"
+  if [ -z "$skey" ]; then
+    case "$keys" in
+      *,*) fail "$dname: $sns/$sname has the keys $keys; name one in the environment" ;;
+      "") fail "$dname: $sns/$sname has no key" ;;
+      *) skey=$keys ;;
+    esac
+  fi
+  case ",$keys," in *",$skey,"*) ;; *) fail "$dname: $sns/$sname has no key $skey" ;; esac
+  set +e
+  k -n "$sns" get secret "$sname" -o json 2>/dev/null |
+    jq --arg key "$skey" --arg name "$dname" --arg ns "$NS" \
+      '{apiVersion: "v1", kind: "Secret", type: "Opaque",
+        metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "policyd"}},
+        data: {password: .data[$key]}}' 2>/dev/null |
+    k apply -f - >/dev/null 2>&1
+  local st=("${PIPESTATUS[@]}")
+  set -e
+  [ "${st[0]}" -eq 0 ] || fail "$dname: reading $sns/$sname"
+  [ "${st[1]}" -eq 0 ] || fail "$dname: building the Secret"
+  [ "${st[2]}" -eq 0 ] || fail "$dname: kubectl apply"
+  echo "$NS/$dname: password"
+}
+
+copy redis redis-password "${REDIS_SRC_KEY:-}" policyd-redis-password
+copy redis valkey-sentinel "${SENTINEL_SRC_KEY:-}" policyd-redis-sentinel-password
+
+# The database user: one password for both Secrets, made once.
+have_dsn=0; have_user=0
+exists "$NS" policyd-sql && have_dsn=1
+exists "$DB_NS" policyd-db-user && have_user=1
+if [ "$have_dsn" -eq 1 ] && [ "$have_user" -eq 1 ]; then
+  echo "$NS/policyd-sql: dsn (kept)"
+  echo "$DB_NS/policyd-db-user: password (kept)"
+  exit 0
+fi
+[ "$have_dsn" -eq 0 ] && [ "$have_user" -eq 0 ] ||
+  fail "policyd-sql and $DB_NS/policyd-db-user: only one exists; remove it to make both again"
+
+set +e
+openssl rand -hex 24 2>/dev/null |
+  jq -R --arg ns "$NS" --arg dbns "$DB_NS" --arg host "$DSN_HOST" --arg db "$DSN_DB" \
+    '{apiVersion: "v1", kind: "List", items: [
+       {apiVersion: "v1", kind: "Secret", type: "Opaque",
+        metadata: {name: "policyd-sql", namespace: $ns, labels: {"app.kubernetes.io/part-of": "policyd"}},
+        stringData: {dsn: ("policyd:" + . + "@tcp(" + $host + ")/" + $db)}},
+       {apiVersion: "v1", kind: "Secret", type: "Opaque",
+        metadata: {name: "policyd-db-user", namespace: $dbns, labels: {"app.kubernetes.io/part-of": "policyd"}},
+        stringData: {password: .}}]}' 2>/dev/null |
+  k apply -f - >/dev/null 2>&1
+st=("${PIPESTATUS[@]}")
+set -e
+[ "${st[0]}" -eq 0 ] || fail "policyd-sql: making the password"
+[ "${st[1]}" -eq 0 ] || fail "policyd-sql: building the Secrets"
+[ "${st[2]}" -eq 0 ] || fail "policyd-sql: kubectl apply"
+echo "$NS/policyd-sql: dsn"
+echo "$DB_NS/policyd-db-user: password"
