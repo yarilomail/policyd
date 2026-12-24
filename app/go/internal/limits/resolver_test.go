@@ -38,7 +38,7 @@ func (f *fakeSource) set(rows map[string]Row, err error) {
 func set(n int64) Value { return Value{N: n, Set: true} }
 
 func TestNoDatabaseGivesTheGlobalLimit(t *testing.T) {
-	d := NewResolver(nil, 300, time.Minute).Send(context.Background(), "a@b.c")
+	d := NewResolver(nil, 300, 1000, time.Minute).Send(context.Background(), "a@b.c")
 	if !d.Enabled || d.Limit != 300 || d.Level != LevelGlobal || d.Err != nil {
 		t.Fatalf("decision = %+v", d)
 	}
@@ -52,7 +52,7 @@ func TestCascade(t *testing.T) {
 		"o@d": {Enabled: set(0), SendMailbox: set(10)},
 		"n@d": {SendDomain: set(0)},
 	}}
-	r := NewResolver(src, 300, 0)
+	r := NewResolver(src, 300, 1000, 0)
 	for _, tc := range []struct {
 		addr    string
 		enabled bool
@@ -77,9 +77,9 @@ func TestCascade(t *testing.T) {
 
 func TestCacheKeepsEachAddressForTheTTL(t *testing.T) {
 	src := &fakeSource{rows: map[string]Row{"a@d": {SendMailbox: set(10)}}}
-	r := NewResolver(src, 300, time.Minute)
+	r := NewResolver(src, 300, 1000, time.Minute)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	r.now = func() time.Time { return now }
+	r.c.now = func() time.Time { return now }
 
 	if d := r.Send(context.Background(), "a@d"); d.Cached || d.Limit != 10 {
 		t.Fatalf("first = %+v", d)
@@ -105,11 +105,7 @@ func TestCacheKeepsEachAddressForTheTTL(t *testing.T) {
 	// failed b@d goes, the good a@d stays, c@d is new.
 	now = now.Add(3 * time.Minute)
 	_ = r.Send(context.Background(), "c@d")
-	r.mu.Lock()
-	_, a := r.cache["a@d"]
-	_, b := r.cache["b@d"]
-	n := len(r.cache)
-	r.mu.Unlock()
+	a, b, n := r.c.has("a@d"), r.c.has("b@d"), r.c.size()
 	if !a || b || n != 2 {
 		t.Fatalf("cache: a@d %v, b@d %v, %d entries; want a@d and c@d", a, b, n)
 	}
@@ -117,7 +113,7 @@ func TestCacheKeepsEachAddressForTheTTL(t *testing.T) {
 
 func TestNoCacheQueriesEveryTime(t *testing.T) {
 	src := &fakeSource{}
-	r := NewResolver(src, 300, 0)
+	r := NewResolver(src, 300, 1000, 0)
 	for i := 0; i < 3; i++ {
 		if d := r.Send(context.Background(), "a@d"); d.Cached {
 			t.Fatal("cached with sql_cache_ttl 0")
@@ -137,9 +133,9 @@ func failingAfterAnswers(t *testing.T) (*Resolver, *fakeSource, *time.Time) {
 		"own@d": {Enabled: set(1), SendMailbox: set(10)},
 		"off@d": {Enabled: set(0)},
 	}}
-	r := NewResolver(src, 300, time.Minute)
+	r := NewResolver(src, 300, 1000, time.Minute)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	r.now = func() time.Time { return now }
+	r.c.now = func() time.Time { return now }
 	_ = r.Send(context.Background(), "own@d")
 	_ = r.Send(context.Background(), "off@d")
 	now = now.Add(time.Minute)
@@ -227,7 +223,7 @@ func TestGoodAnswerOutlivesTheSweep(t *testing.T) {
 // for its result.
 func TestOneQueryForAnAddressAtATime(t *testing.T) {
 	src := &fakeSource{rows: map[string]Row{"a@d": {SendMailbox: set(10)}}, block: make(chan struct{})}
-	r := NewResolver(src, 300, time.Minute)
+	r := NewResolver(src, 300, 1000, time.Minute)
 	const n = 20
 	var wg sync.WaitGroup
 	got := make([]Decision, n)
@@ -237,9 +233,7 @@ func TestOneQueryForAnAddressAtATime(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		r.mu.Lock()
-		_, running := r.inflight["a@d"]
-		r.mu.Unlock()
+		running := r.c.running() == 1
 		if running || time.Now().After(deadline) {
 			break
 		}
@@ -269,9 +263,9 @@ func TestOneQueryForAnAddressAtATime(t *testing.T) {
 // cache had: the good answer, or the global limit.
 func TestWaiterThatCannotWait(t *testing.T) {
 	src := &fakeSource{rows: map[string]Row{"a@d": {SendMailbox: set(10)}, "b@d": {SendMailbox: set(20)}}}
-	r := NewResolver(src, 300, time.Minute)
+	r := NewResolver(src, 300, 1000, time.Minute)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	r.now = func() time.Time { return now }
+	r.c.now = func() time.Time { return now }
 	_ = r.Send(context.Background(), "a@d")
 	now = now.Add(time.Minute)
 	block := make(chan struct{})
@@ -284,9 +278,7 @@ func TestWaiterThatCannotWait(t *testing.T) {
 		go func(a string) { defer wg.Done(); _ = r.Send(context.Background(), a) }(a)
 	}
 	for {
-		r.mu.Lock()
-		n := len(r.inflight)
-		r.mu.Unlock()
+		n := r.c.running()
 		if n == 2 {
 			break
 		}

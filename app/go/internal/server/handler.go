@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -41,16 +42,31 @@ const maxAddressBytes = 64 + 1 + 255
 type Handler struct {
 	cfg     config.Config
 	send    Counter
+	receive Counter
 	limits  *limits.Resolver
+	aliases *limits.Aliases // nil: a recipient counts on its own address
 	metrics *Metrics
 	errLog  *rateLog
 	log     *slog.Logger
 }
 
-// NewHandler makes a Handler. lim gives the limit of each mailbox; with no
-// database it gives send_limit.
-func NewHandler(cfg config.Config, send Counter, lim *limits.Resolver, m *Metrics, log *slog.Logger) *Handler {
-	return &Handler{cfg: cfg, send: send, limits: lim, metrics: m, errLog: newRateLog(cfg.ErrorLogInterval.D()), log: log}
+// NewHandler makes a Handler. lim gives the limits of each mailbox; with no
+// database it gives send_limit and receive_limit. aliases resolves a
+// recipient to its mailbox; nil counts each recipient on its own address.
+func NewHandler(cfg config.Config, send, receive Counter, lim *limits.Resolver, aliases *limits.Aliases, m *Metrics, log *slog.Logger) *Handler {
+	return &Handler{cfg: cfg, send: send, receive: receive, limits: lim, aliases: aliases, metrics: m,
+		errLog: newRateLog(cfg.ErrorLogInterval.D()), log: log}
+}
+
+// SQLError counts a failed query and logs it at most once in
+// error_log_interval. query names the key of the query.
+func (h *Handler) SQLError(query string, err error) {
+	h.metrics.BackendErrors.WithLabelValues("sql").Inc()
+	if h.errLog.allow(query) {
+		h.log.Error("policyd: "+query+" failed; the global limit applies where no earlier answer is known", "err", err)
+	} else {
+		h.log.Debug("policyd: "+query+" failed", "err", err)
+	}
 }
 
 // connState is what one connection remembers between its requests.
@@ -73,7 +89,7 @@ func (h *Handler) Handle(ctx context.Context, req policy.Request, cs *connState)
 	state := req["protocol_state"]
 	action, result := h.handle(ctx, req, direction, state, cs)
 	label := direction
-	if label != "send" {
+	if label != "send" && label != "receive" {
 		label = "unknown"
 	}
 	h.metrics.Requests.WithLabelValues(label, stateLabel(state), result).Inc()
@@ -82,13 +98,18 @@ func (h *Handler) Handle(ctx context.Context, req policy.Request, cs *connState)
 }
 
 func (h *Handler) handle(ctx context.Context, req policy.Request, direction, state string, cs *connState) (string, string) {
-	if req["request"] != "smtpd_access_policy" || direction != "send" || (state != "RCPT" && state != "END-OF-MESSAGE") {
+	served := req["request"] == "smtpd_access_policy" &&
+		((direction == "send" && (state == "RCPT" || state == "END-OF-MESSAGE")) || (direction == "receive" && state == "RCPT"))
+	if !served {
 		if !cs.misconfigLogged {
 			cs.misconfigLogged = true
 			h.log.Error("policyd: request from a hook policyd does not serve; check policy_context and the restriction list",
 				"request", req["request"], "policy_context", direction, "protocol_state", state, "instance", req["instance"])
 		}
 		return h.failureAction(), resultMisconfigured
+	}
+	if direction == "receive" {
+		return h.handleReceive(ctx, req)
 	}
 	raw := req["sasl_username"]
 	if raw == "" {
@@ -127,14 +148,7 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		res, err = h.send.Add(rctx, mailbox, n, limit)
 	}
 	if err != nil {
-		h.metrics.BackendErrors.WithLabelValues("redis").Inc()
-		if h.errLog.allow("redis") {
-			h.log.Error("policyd: redis failed; on_redis_error applies", "err", err, "mailbox", mailbox,
-				"on_redis_error", h.cfg.OnRedisError, "instance", req["instance"])
-		} else {
-			h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "instance", req["instance"])
-		}
-		return h.failureAction(), resultError
+		return h.redisFailed(err, mailbox, req["instance"])
 	}
 	if res.Allowed {
 		return dunno, resultAllowed
@@ -150,11 +164,25 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 	return h.cfg.SendRefusedAction, resultRefused
 }
 
-// sendLimit is the limit of mailbox: from the database when it answers, else
-// send_limit. A failed query is counted and logged at most once in
-// error_log_interval.
+func (h *Handler) redisFailed(err error, mailbox, instance string) (string, string) {
+	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
+	if h.errLog.allow("redis") {
+		h.log.Error("policyd: redis failed; on_redis_error applies", "err", err, "mailbox", mailbox,
+			"on_redis_error", h.cfg.OnRedisError, "instance", instance)
+	} else {
+		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "instance", instance)
+	}
+	return h.failureAction(), resultError
+}
+
+// sendLimit is the sending limit of mailbox: from the database when it
+// answers, else send_limit.
 func (h *Handler) sendLimit(ctx context.Context, mailbox, instance string) limits.Decision {
-	d := h.limits.Send(ctx, mailbox)
+	return h.counted(h.limits.Send(ctx, mailbox))
+}
+
+// counted counts the cache result and a failed query of d.
+func (h *Handler) counted(d limits.Decision) limits.Decision {
 	if h.cfg.SQLDriver != "" {
 		res := "miss"
 		if d.Cached {
@@ -163,15 +191,83 @@ func (h *Handler) sendLimit(ctx context.Context, mailbox, instance string) limit
 		h.metrics.SQLCache.WithLabelValues(res).Inc()
 	}
 	if d.Err != nil && !d.Cached {
-		h.metrics.BackendErrors.WithLabelValues("sql").Inc()
-		if h.errLog.allow("sql") {
-			h.log.Error("policyd: limits_sql_query failed; the global limit applies", "err", d.Err,
-				"mailbox", mailbox, "send_limit", h.cfg.SendLimit, "instance", instance)
-		} else {
-			h.log.Debug("policyd: limits_sql_query failed", "err", d.Err, "mailbox", mailbox, "instance", instance)
-		}
+		h.SQLError("limits_sql_query", d.Err)
 	}
 	return d
+}
+
+// handleReceive counts one recipient at RCPT on the mailbox it goes to.
+func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string, string) {
+	rcpt, ok := normalizeLogin(req["recipient"])
+	if !ok || strings.IndexByte(rcpt, '@') <= 0 {
+		h.log.Debug("policyd: recipient is not an address", "recipient", req["recipient"], "instance", req["instance"])
+		return dunno, resultError
+	}
+	rcpt = stripDelimiter(rcpt, h.cfg.RecipientDelimiter)
+
+	t := limits.Target{Key: rcpt}
+	var aerr error
+	if h.aliases != nil {
+		t, aerr = h.aliases.Resolve(ctx, rcpt)
+	}
+	var d limits.Decision
+	switch {
+	case errors.Is(aerr, limits.ErrAliasUnknown):
+		// The counter key must come from the alias table; without its
+		// answer the recipient is not counted, as when Redis fails. The
+		// failed query is counted and logged where it ran.
+		h.log.Debug("policyd: alias answer not known; the recipient is not counted", "err", aerr, "recipient", rcpt, "instance", req["instance"])
+		return dunno, resultError
+	case aerr != nil:
+		// A loop or too many hops: an error of the alias table. t.Key is the
+		// alias row it starts from.
+		if h.errLog.allow("alias") {
+			h.log.Warn("policyd: the alias table does not resolve; the global limit applies", "err", aerr,
+				"recipient", rcpt, "key", t.Key, "instance", req["instance"])
+		}
+		d = limits.Decision{Enabled: true, Limit: h.cfg.ReceiveLimit, Level: limits.LevelGlobal}
+	case t.Several:
+		d = limits.Decision{Enabled: true, Limit: h.cfg.ReceiveLimit, Level: limits.LevelGlobal}
+	default:
+		d = h.counted(h.limits.Receive(ctx, t.Key))
+	}
+	if !d.Enabled {
+		return dunno, resultExempt
+	}
+	if d.Limit == 0 {
+		return dunno, resultAllowed
+	}
+	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
+	defer cancel()
+	res, err := h.receive.Add(rctx, t.Key, 1, d.Limit)
+	if err != nil {
+		return h.redisFailed(err, t.Key, req["instance"])
+	}
+	if res.Allowed {
+		return dunno, resultAllowed
+	}
+	h.metrics.Refusals.WithLabelValues("receive", d.Level).Inc()
+	level := slog.LevelDebug
+	if res.FirstRefusal {
+		level = slog.LevelInfo
+	}
+	h.log.Log(ctx, level, "policyd: receiving limit reached", "direction", "receive", "mailbox", t.Key, "recipient", rcpt,
+		"limit", d.Limit, "level", d.Level, "used", res.Used, "free_at", res.HourEnd.UTC().Format(time.RFC3339),
+		"instance", req["instance"])
+	return h.cfg.ReceiveRefusedAction, resultRefused
+}
+
+// stripDelimiter removes the extension of the local part: with "+",
+// "a+tag@d" is "a@d", as the relay delivers it.
+func stripDelimiter(addr, delim string) string {
+	if delim == "" {
+		return addr
+	}
+	at := strings.LastIndexByte(addr, '@')
+	if i := strings.Index(addr[:at], delim); i > 0 {
+		return addr[:i] + addr[at:]
+	}
+	return addr
 }
 
 // stateLabel keeps the state label to the states Postfix has.

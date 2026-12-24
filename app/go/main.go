@@ -67,6 +67,7 @@ func run(args []string, out io.Writer) error {
 	// The database is opened, not connected: policyd is Ready without it, and
 	// a mailbox gets the global limit while it does not answer.
 	var src limits.Source
+	var aliasSrc limits.AliasSource
 	if cfg.SQLDriver != "" {
 		q, err := limits.ParseQuery(cfg.SQLDriver, cfg.LimitsSQLQuery)
 		if err != nil {
@@ -77,12 +78,26 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 		defer func() { _ = db.Close() }()
-		src = limits.NewSQL(db, q, cfg.SQLTimeout.D())
+		s := limits.NewSQL(db, q, cfg.SQLTimeout.D())
+		src = s
+		if cfg.AliasSQLQuery != "" {
+			aq, err := limits.ParseQuery(cfg.SQLDriver, cfg.AliasSQLQuery)
+			if err != nil {
+				return fmt.Errorf("alias_sql_query: %w", err)
+			}
+			aliasSrc = limits.NewAliasSQL(s, aq)
+		}
 	}
 
 	m := server.NewMetrics()
-	h := server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()),
-		limits.NewResolver(src, cfg.SendLimit, cfg.SQLCacheTTL.D()), m, log)
+	var h *server.Handler
+	var aliases *limits.Aliases
+	if aliasSrc != nil {
+		aliases = limits.NewAliases(aliasSrc, cfg.AliasMaxHops, cfg.SQLCacheTTL.D(), func(err error) { h.SQLError("alias_sql_query", err) })
+	}
+	h = server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()),
+		counter.New(rdb, cfg.KeyPrefix, "receive", cfg.RedisOpTimeout.D()),
+		limits.NewResolver(src, cfg.SendLimit, cfg.ReceiveLimit, cfg.SQLCacheTTL.D()), aliases, m, log)
 	srv := server.New(cfg, h, m, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -115,7 +130,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen,
-		"send_limit", cfg.SendLimit, "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
+		"send_limit", cfg.SendLimit, "receive_limit", cfg.ReceiveLimit, "aliases", cfg.AliasSQLQuery != "", "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
 	// Ready once the policy port is bound. Redis is not needed for that: a
 	// request without Redis gets the on_redis_error action.
 	ready.Store(true)

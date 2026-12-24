@@ -20,6 +20,9 @@ config:
   metrics_read_header_timeout: 10s
   # Recipients each mailbox sends to in one clock hour; 0 is no limit.
   send_limit: 300
+  # Messages each mailbox receives in one clock hour, counted at RCPT on the
+  # mailbox the recipient resolves to; 0 is no limit.
+  receive_limit: 1000
   key_prefix: "yarilo:policyd:"
   redis_addr: ""                 # redis://host:port/db; required; no user or password here (redis_password)
   sentinel_addrs: []
@@ -31,6 +34,7 @@ config:
   on_redis_error: dunno
   defer_action: "451 4.3.0 Rate limit service unavailable"
   send_refused_action: "450 4.7.1 Sending limit reached, try again later"
+  receive_refused_action: "450 4.7.1 Receiving limit reached, try again later"
   request_max_bytes: 65536
   request_max_attributes: 100
   # Above the Postfix smtpd_policy_service_max_idle (300s), so Postfix
@@ -51,6 +55,15 @@ config:
   sql_cache_ttl: 60s
   # Database connections of one pod; 1 to conn_max.
   sql_max_conns: 10
+  # The alias query of the relay that accepts the mail (one column of
+  # addresses separated by commas). Needs sql_driver. Empty: the counter key
+  # is the recipient address as sent, so each invented address in a domain
+  # with a catch-all row makes its own counter; an installation with a
+  # catch-all row must set this query.
+  alias_sql_query: ""
+  alias_max_hops: 5
+  # The recipient_delimiter of that relay; empty or one character.
+  recipient_delimiter: ""
 
 # Passwords come from Secrets only; the chart passes them as environment
 # variables and the configuration names the variables.
