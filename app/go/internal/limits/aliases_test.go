@@ -256,16 +256,17 @@ func TestAliasEdges(t *testing.T) {
 	if got, err := NewAliases(nil, 5, time.Minute, nil).Resolve(context.Background(), "x@d"); err != nil || got.Key != "x@d" {
 		t.Errorf("no alias query = %+v, %v", got, err)
 	}
-	// The @domain row fails: reported, and the answer of the address is not
-	// taken for a catch-all answer.
+	// The @domain row fails: the answer of the address could be the
+	// catch-all, so the address is not known, not counted and not cached;
+	// the failure is reported.
 	var errs []error
 	dom := &domainFails{fakeAliases{rows: map[string][]string{"m@e": {"m2@e"}, "m2@e": {"m2@e"}}}}
 	b := NewAliases(dom, 5, time.Minute, func(err error) { errs = append(errs, err) })
-	if got, err := b.Resolve(context.Background(), "m@e"); err != nil || got.Key != "m2@e" {
-		t.Errorf("with the @domain row failing = %+v, %v", got, err)
+	if got, err := b.Resolve(context.Background(), "m@e"); !errors.Is(err, ErrAliasUnknown) || got.Key != "" {
+		t.Errorf("with the @domain row failing = %+v, %v; want ErrAliasUnknown", got, err)
 	}
-	if len(errs) == 0 || !b.c.has("m@e") {
-		t.Errorf("errors %v, m@e cached %v: want the failure reported and the row kept", errs, b.c.has("m@e"))
+	if len(errs) == 0 || b.c.has("m@e") {
+		t.Errorf("errors %v, m@e cached %v: want the failure reported and no entry", errs, b.c.has("m@e"))
 	}
 	// A query error of the database.
 	td := openTestDB(t, "sqlite", "file:"+filepath.Join(t.TempDir(), "users.db"))
@@ -302,4 +303,29 @@ func TestCatchAllKeyIsTheDomainRow(t *testing.T) {
 	if got, err := a.Resolve(context.Background(), "invented@loop.test"); !errors.Is(err, ErrAliasLoop) || got.Key != "@loop.test" {
 		t.Errorf("loop behind the catch-all = %+v, %v; want key @loop.test", got, err)
 	}
+}
+
+// A target deeper on the chain without a known answer: the recipient is not
+// known either.
+func TestUnknownDeeperOnTheChain(t *testing.T) {
+	src := &failsFor{fakeAliases: fakeAliases{rows: map[string][]string{"a@d": {"b@d"}, "@d": nil}}, addr: "b@d"}
+	a := NewAliases(src, 5, time.Minute, func(error) {})
+	if got, err := a.Resolve(context.Background(), "a@d"); !errors.Is(err, ErrAliasUnknown) || got.Key != "" {
+		t.Fatalf("unknown target = %+v, %v; want ErrAliasUnknown", got, err)
+	}
+	if !a.CacheHas("a@d") || a.CacheHas("x@d") || a.CacheSize() != 3 {
+		t.Fatalf("cache: a@d %v, %d entries; want a@d, @d and the failed b@d", a.CacheHas("a@d"), a.CacheSize())
+	}
+}
+
+type failsFor struct {
+	fakeAliases
+	addr string
+}
+
+func (f *failsFor) Targets(ctx context.Context, addr string) ([]string, error) {
+	if addr == f.addr {
+		return nil, errors.New("down")
+	}
+	return f.fakeAliases.Targets(ctx, addr)
 }

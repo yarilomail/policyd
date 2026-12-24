@@ -179,16 +179,23 @@ func (a *Aliases) targets(ctx context.Context, addr string) ([]string, bool, err
 		pin: func(v []string) bool { return len(v) > 0 },
 	}
 	dom := domainRow(addr)
-	isDomain := func(v []string) bool {
+	// isDomain says whether v is the answer of the @domain row of addr;
+	// known is false when that row has no known answer.
+	isDomain := func(v []string) (is, known bool) {
 		// A row to itself is a mailbox row of its own.
 		if dom == "" || (len(v) == 1 && v[0] == addr) {
-			return false
+			return false, true
 		}
 		d, ok := a.get(ctx, dom, func([]string) bool { return true })
-		return ok && slices.Equal(d, v)
+		return ok && slices.Equal(d, v), ok
 	}
-	// The answer of the @domain row takes no entry of its own.
-	p.keep = func(v []string) bool { return !isDomain(v) }
+	// The answer of the @domain row takes no entry of its own. Without a
+	// known @domain answer nothing is kept: the answer could be the
+	// catch-all.
+	p.keep = func(v []string) bool {
+		is, known := isDomain(v)
+		return known && !is
+	}
 	e, err, cached := a.c.get(ctx, addr, func(ctx context.Context) ([]string, error) { return a.src.Targets(ctx, addr) }, p)
 	if err != nil && !cached {
 		a.onError(err)
@@ -200,8 +207,18 @@ func (a *Aliases) targets(ctx context.Context, addr string) ([]string, bool, err
 		return nil, false, fmt.Errorf("%w: alias_sql_query: %w", ErrAliasUnknown, err)
 	}
 	// The @domain row is in the cache, so this costs no query.
-	return e.v, isDomain(e.v), nil
+	is, known := isDomain(e.v)
+	if !known {
+		return nil, false, fmt.Errorf("%w: alias_sql_query: no answer for %s", ErrAliasUnknown, dom)
+	}
+	return e.v, is, nil
 }
+
+// CacheSize is the number of entries in the alias cache.
+func (a *Aliases) CacheSize() int { return a.c.size() }
+
+// CacheHas says whether the alias cache has an entry for key.
+func (a *Aliases) CacheHas(key string) bool { return a.c.has(key) }
 
 // get is the good answer of key, if there is one.
 func (a *Aliases) get(ctx context.Context, key string, pin func([]string) bool) ([]string, bool) {

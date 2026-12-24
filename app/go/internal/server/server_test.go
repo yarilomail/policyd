@@ -638,9 +638,10 @@ func TestFailedRefreshKeepsTheMailboxLimitAndCountsTheError(t *testing.T) {
 // aliasMap answers like the relay query: the row of the address, else the
 // @domain row.
 type aliasMap struct {
-	mu   sync.Mutex
-	rows map[string][]string
-	err  error
+	mu         sync.Mutex
+	rows       map[string][]string
+	err        error
+	failDomain bool // only the query of an @domain row fails
 }
 
 func (a *aliasMap) Targets(_ context.Context, addr string) ([]string, error) {
@@ -648,6 +649,9 @@ func (a *aliasMap) Targets(_ context.Context, addr string) ([]string, error) {
 	defer a.mu.Unlock()
 	if a.err != nil {
 		return nil, a.err
+	}
+	if a.failDomain && strings.HasPrefix(addr, "@") {
+		return nil, errors.New("connection refused")
 	}
 	if v, ok := a.rows[addr]; ok {
 		return v, nil
@@ -790,16 +794,19 @@ func TestInventedAddressesLeaveBoundedRedisKeys(t *testing.T) {
 		which string
 	}{
 		{"query failing", map[string][]string{"@c.test": {"catchall@c.test"}}, true, 0, ""},
+		{"@domain row failing", map[string][]string{"@c.test": {"catchall@c.test"}, "catchall@c.test": {"catchall@c.test"}}, false, 0, ""},
 		{"catch-all to several", map[string][]string{"@c.test": {"x@a.test", "y@a.test"}, "x@a.test": {"x@a.test"}, "y@a.test": {"y@a.test"}}, false, 1, "@c.test"},
 		{"loop behind the catch-all", map[string][]string{"@c.test": {"l1@a.test"}, "l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"}}, false, 1, "@c.test"},
 	} {
 		prefix := fmt.Sprintf("test:%s:%d:", strings.ReplaceAll(tc.name, " ", "-"), time.Now().UnixNano())
-		al := &aliasMap{rows: tc.rows}
+		al := &aliasMap{rows: tc.rows, failDomain: tc.name == "@domain row failing"}
 		if tc.fail {
 			al.err = errors.New("connection refused")
 		}
 		h, _, _ := receiveHandler(t, "receive_limit: 100000\n", nil, al, nil)
 		h.receive = counter.New(rdb, prefix, "receive", 5*time.Second)
+		// The cache must stay empty too.
+		h.aliases = limits.NewAliases(al, 5, time.Minute, func(error) {})
 		var cs connState
 		for i := 0; i < 10000; i++ {
 			_ = h.Handle(context.Background(), rcptReq(fmt.Sprintf("x%d@c.test", i)), &cs)
@@ -810,12 +817,20 @@ func TestInventedAddressesLeaveBoundedRedisKeys(t *testing.T) {
 		}
 		if len(keys) != tc.keys {
 			t.Errorf("%s: %d keys under the prefix, want %d", tc.name, len(keys), tc.keys)
-			continue
-		}
-		if tc.which != "" && !strings.Contains(keys[0], ":"+tc.which+":") {
+		} else if tc.which != "" && !strings.Contains(keys[0], ":"+tc.which+":") {
 			t.Errorf("%s: key %s, want the %s row", tc.name, keys[0], tc.which)
 		}
-		_ = rdb.Del(context.Background(), keys...).Err()
+		if len(keys) > 0 {
+			_ = rdb.Del(context.Background(), keys...).Err()
+		}
+		// No invented address takes an entry in the alias cache. With the
+		// @domain row failing the one entry is that failure, which holds the
+		// next try of the row to one in sql_cache_ttl.
+		if tc.name == "@domain row failing" {
+			if n := h.aliases.CacheSize(); n != 1 || !h.aliases.CacheHas("@c.test") {
+				t.Errorf("%s: the alias cache holds %d entries (@c.test %v), want only the failed @c.test", tc.name, n, h.aliases.CacheHas("@c.test"))
+			}
+		}
 	}
 }
 
