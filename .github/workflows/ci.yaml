@@ -103,9 +103,32 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+      # The limits query runs on each database policyd supports; SQLite runs
+      # in the test itself.
+      mysql:
+        image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        ports:
+          - 3306:3306
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: policyd_test
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest" --health-interval 3s --health-timeout 3s --health-retries 30
+      postgres:
+        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: policyd_test
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       POLICYD_TEST_REDIS: redis://127.0.0.1:6379/15
       POLICYD_REQUIRE_REDIS: "1"
+      POLICYD_TEST_MYSQL: root:test@tcp(127.0.0.1:3306)/policyd_test
+      POLICYD_TEST_POSTGRES: postgres://postgres:test@127.0.0.1:5432/policyd_test?sslmode=disable
+      POLICYD_REQUIRE_SQL: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1

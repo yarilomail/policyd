@@ -7,9 +7,9 @@ database; a global limit comes from the configuration; the counters are in
 Redis.
 
 Status: the sending limit. policyd counts the recipients each mailbox sends
-to in one clock hour against the global `send_limit`. Limits from the user
-database, the receiving limit and the admin port come in the next pull
-requests.
+to in one clock hour. The limit of a mailbox comes from the user database:
+the mailbox limit, else the domain limit, else the global `send_limit`. The
+receiving limit and the admin port come in the next pull requests.
 
 ## Postfix configuration
 
@@ -34,6 +34,17 @@ password is only `${ENV}`, the name of an environment variable set from a
 Secret. The chart writes the file from `config` in `helm/values.yaml`, where
 every key has its default.
 
+The user database is optional. Set `sql_driver` (`mysql`, `postgres` or
+`sqlite`), `sql_dsn` as `${ENV}` and `limits_sql_query`. The query returns
+one row with the columns `policyd_enabled`, `policyd_send_mailbox`,
+`policyd_receive_mailbox`, `policyd_send_domain` and
+`policyd_receive_domain`. In the query, `%s` is the address and `%d` is its
+domain. policyd sends both as bound parameters, never as query text. A NULL
+value, a missing row or a failed query gives the next level. `0` is no
+limit. `policyd_enabled` = 0 puts the mailbox outside the limits. Use a
+database user that can only read. policyd starts without a database
+connection.
+
 Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org](https://yarilomail.org)
 
 [![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
@@ -46,6 +57,7 @@ Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org]
 | `app/go/internal/config` | the configuration file and its checks |
 | `app/go/internal/policy` | the policy protocol, with its size limits |
 | `app/go/internal/counter` | the counters in Redis |
+| `app/go/internal/limits` | the limits query, the mailbox, domain and global levels, the cache |
 | `app/go/internal/server` | the policy port, the decisions and the metrics |
 | `helm` | the Helm chart |
 | `.github` | CI, secret scan, dependency checks, Dependabot |

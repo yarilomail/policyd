@@ -20,6 +20,7 @@ import (
 
 	"github.com/yarilomail/policyd/internal/config"
 	"github.com/yarilomail/policyd/internal/counter"
+	"github.com/yarilomail/policyd/internal/limits"
 	"github.com/yarilomail/policyd/internal/server"
 )
 
@@ -63,8 +64,25 @@ func run(args []string, out io.Writer) error {
 	}
 	defer func() { _ = rdb.Close() }()
 
+	// The database is opened, not connected: policyd is Ready without it, and
+	// a mailbox gets the global limit while it does not answer.
+	var src limits.Source
+	if cfg.SQLDriver != "" {
+		q, err := limits.ParseQuery(cfg.SQLDriver, cfg.LimitsSQLQuery)
+		if err != nil {
+			return fmt.Errorf("limits_sql_query: %w", err)
+		}
+		db, err := limits.Open(cfg.SQLDriver, cfg.SQLDSN, cfg.SQLMaxConns)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
+		src = limits.NewSQL(db, q, cfg.SQLTimeout.D())
+	}
+
 	m := server.NewMetrics()
-	h := server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()), m, log)
+	h := server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()),
+		limits.NewResolver(src, cfg.SendLimit, cfg.SQLCacheTTL.D()), m, log)
 	srv := server.New(cfg, h, m, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -97,7 +115,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen,
-		"send_limit", cfg.SendLimit, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
+		"send_limit", cfg.SendLimit, "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
 	// Ready once the policy port is bound. Redis is not needed for that: a
 	// request without Redis gets the on_redis_error action.
 	ready.Store(true)

@@ -124,8 +124,9 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		// The shutdown does not cancel a request that is being answered:
-		// shutdown_drain gives it time, redis_op_timeout bounds it.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.RedisOpTimeout.D())
+		// shutdown_drain gives it time; sql_timeout and redis_op_timeout
+		// bound its two backends.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.requestTimeout())
 		action := s.handler.Handle(rctx, req, &cs)
 		cancel()
 		if err := policy.WriteAction(w, action); err != nil {
@@ -153,4 +154,14 @@ func (s *Server) readFailed(conn net.Conn, err error) {
 	default:
 		s.log.Debug("policyd: connection ended", "err", err, "remote", conn.RemoteAddr().String())
 	}
+}
+
+// requestTimeout is the longest a request may take: one database query and
+// the Redis commands.
+func (s *Server) requestTimeout() time.Duration {
+	t := s.cfg.RedisOpTimeout.D()
+	if s.cfg.SQLDriver != "" {
+		t += s.cfg.SQLTimeout.D()
+	}
+	return t
 }

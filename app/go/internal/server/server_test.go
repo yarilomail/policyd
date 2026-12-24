@@ -19,6 +19,7 @@ import (
 
 	"github.com/yarilomail/policyd/internal/config"
 	"github.com/yarilomail/policyd/internal/counter"
+	"github.com/yarilomail/policyd/internal/limits"
 	"github.com/yarilomail/policyd/internal/policy"
 )
 
@@ -76,7 +77,8 @@ func newHandler(t *testing.T, extra string, fc *fakeCounter) (*Handler, *Metrics
 	lb := &logBuf{}
 	m := NewMetrics()
 	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	return NewHandler(testConfig(t, extra), fc, m, log), m, lb
+	cfg := testConfig(t, extra)
+	return NewHandler(cfg, fc, limits.NewResolver(nil, cfg.SendLimit, 0), m, log), m, lb
 }
 
 func sendReq(state string) policy.Request {
@@ -261,7 +263,7 @@ func startServer(t *testing.T, extra string, fc Counter) (string, *Metrics, *log
 	lb := &logBuf{}
 	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	m := NewMetrics()
-	srv := New(cfg, NewHandler(cfg, fc, m, log), m, log)
+	srv := New(cfg, NewHandler(cfg, fc, limits.NewResolver(nil, cfg.SendLimit, 0), m, log), m, log)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -454,5 +456,176 @@ func TestShutdownClosesAfterTheDrain(t *testing.T) {
 func TestStateLabel(t *testing.T) {
 	if stateLabel("RCPT") != "RCPT" || stateLabel("anything") != "unknown" {
 		t.Fatal("stateLabel")
+	}
+}
+
+// fakeSource answers the limits query with row or err.
+type fakeSource struct {
+	row limits.Row
+	err error
+}
+
+func (f fakeSource) Lookup(context.Context, string) (limits.Row, error) { return f.row, f.err }
+
+func sqlHandler(t *testing.T, extra string, src limits.Source, fc *fakeCounter) (*Handler, *Metrics, *logBuf) {
+	t.Helper()
+	t.Setenv("POLICYD_TEST_DSN", "file::memory:")
+	cfg := testConfig(t, "sql_driver: sqlite\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: SELECT %s\n"+extra)
+	lb := &logBuf{}
+	m := NewMetrics()
+	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return NewHandler(cfg, fc, limits.NewResolver(src, cfg.SendLimit, cfg.SQLCacheTTL.D()), m, log), m, lb
+}
+
+func setv(n int64) limits.Value { return limits.Value{N: n, Set: true} }
+
+func TestDatabaseLimitAndItsLevel(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 20}}
+	h, m, lb := sqlHandler(t, "", fakeSource{row: limits.Row{Enabled: setv(1), SendDomain: setv(20)}}, fc)
+	var cs connState
+	if a := h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs); a != "450 4.7.1 Sending limit reached, try again later" {
+		t.Fatalf("over the domain limit = %q", a)
+	}
+	if len(fc.calls) != 1 || fc.calls[0] != (call{"add", "alice@example.com", 3, 20}) {
+		t.Fatalf("calls = %+v, want an add with the domain limit 20", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.Refusals.WithLabelValues("send", "domain")); v != 1 {
+		t.Fatalf("refusals at level domain = %v", v)
+	}
+	if !strings.Contains(lb.String(), "level=domain") || !strings.Contains(lb.String(), "limit=20") {
+		t.Fatalf("refusal log lacks level=domain limit=20:\n%s", lb.String())
+	}
+	if v := testutil.ToFloat64(m.SQLCache.WithLabelValues("miss")); v != 1 {
+		t.Fatalf("sql cache misses = %v", v)
+	}
+	_ = h.Handle(context.Background(), sendReq("RCPT"), &cs)
+	if v := testutil.ToFloat64(m.SQLCache.WithLabelValues("hit")); v != 1 {
+		t.Fatalf("sql cache hits = %v, want 1 within sql_cache_ttl", v)
+	}
+}
+
+func TestMailboxOutsideTheLimitsIsNotCounted(t *testing.T) {
+	fc := &fakeCounter{}
+	h, m, _ := sqlHandler(t, "", fakeSource{row: limits.Row{Enabled: setv(0), SendMailbox: setv(1)}}, fc)
+	var cs connState
+	for _, st := range []string{"RCPT", "END-OF-MESSAGE"} {
+		if a := h.Handle(context.Background(), sendReq(st), &cs); a != "DUNNO" {
+			t.Fatalf("%s = %q", st, a)
+		}
+		if v := testutil.ToFloat64(m.Requests.WithLabelValues("send", st, "exempt")); v != 1 {
+			t.Fatalf("%s exempt = %v", st, v)
+		}
+	}
+	if len(fc.calls) != 0 {
+		t.Fatalf("the counter was called: %+v", fc.calls)
+	}
+}
+
+// A failed query gives the global limit, one sql backend error for each
+// query and one ERROR line in error_log_interval.
+func TestDatabaseFailureGivesTheGlobalLimit(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, m, lb := sqlHandler(t, "send_limit: 7\nsql_cache_ttl: 0s\n", fakeSource{err: errors.New("connection refused")}, fc)
+	var cs connState
+	for i := 0; i < 2; i++ {
+		if a := h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs); a != "DUNNO" {
+			t.Fatalf("request %d = %q", i, a)
+		}
+	}
+	if fc.calls[0].limit != 7 || fc.calls[1].limit != 7 {
+		t.Fatalf("calls = %+v, want the global limit 7", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v != 2 {
+		t.Fatalf("sql backend errors = %v, want 2", v)
+	}
+	if n := lb.count("level=ERROR msg=\"policyd: limits_sql_query failed"); n != 1 {
+		t.Fatalf("%d ERROR lines, want 1:\n%s", n, lb.String())
+	}
+}
+
+// All sql_max_conns connections are busy: the request waits for one at most
+// sql_timeout, then the global limit applies and the sql error is counted.
+func TestBusyDatabasePoolGivesTheGlobalLimitWithinTheTimeout(t *testing.T) {
+	path := t.TempDir() + "/users.db"
+	db, err := limits.Open("sqlite", "file:"+path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec("CREATE TABLE policyd_limits (name TEXT PRIMARY KEY, send_limit INT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO policyd_limits VALUES ('alice@example.com', 50)"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := limits.ParseQuery("sqlite", "SELECT NULL AS policyd_enabled, (SELECT send_limit FROM policyd_limits WHERE name = %s) AS policyd_send_mailbox,"+
+		" NULL AS policyd_receive_mailbox, NULL AS policyd_send_domain, NULL AS policyd_receive_domain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, m, _ := sqlHandler(t, "send_limit: 300\nsql_timeout: 300ms\nsql_max_conns: 1\nsql_cache_ttl: 0s\n",
+		limits.NewSQL(db, q, 300*time.Millisecond), fc)
+	var cs connState
+	start := time.Now()
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	took := time.Since(start)
+	if took < 250*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("the request took %v, want about sql_timeout (300ms)", took)
+	}
+	if len(fc.calls) != 1 || fc.calls[0].limit != 300 {
+		t.Fatalf("calls = %+v, want the global limit 300", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v != 1 {
+		t.Fatalf("sql backend errors = %v, want 1", v)
+	}
+	_ = held.Close()
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	if fc.calls[1].limit != 50 {
+		t.Fatalf("with a free connection the limit is %d, want the mailbox limit 50", fc.calls[1].limit)
+	}
+}
+
+// flakySource answers row until fail is set.
+type flakySource struct {
+	mu   sync.Mutex
+	row  limits.Row
+	fail bool
+}
+
+func (f *flakySource) Lookup(context.Context, string) (limits.Row, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail {
+		return limits.Row{}, errors.New("connection refused")
+	}
+	return f.row, nil
+}
+
+// A failed refresh keeps the mailbox limit; the failure is counted and
+// logged.
+func TestFailedRefreshKeepsTheMailboxLimitAndCountsTheError(t *testing.T) {
+	src := &flakySource{row: limits.Row{Enabled: setv(1), SendMailbox: setv(10)}}
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, m, lb := sqlHandler(t, "sql_cache_ttl: 1ms\n", src, fc)
+	var cs connState
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	time.Sleep(5 * time.Millisecond)
+	src.mu.Lock()
+	src.fail = true
+	src.mu.Unlock()
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	if len(fc.calls) != 2 || fc.calls[1].limit != 10 {
+		t.Fatalf("calls = %+v, want the mailbox limit 10 after the failed refresh", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v != 1 {
+		t.Fatalf("sql backend errors = %v, want 1", v)
+	}
+	if lb.count("level=ERROR msg=\"policyd: limits_sql_query failed") != 1 {
+		t.Fatalf("want one ERROR line:\n%s", lb.String())
 	}
 }

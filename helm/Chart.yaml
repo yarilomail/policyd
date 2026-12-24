@@ -2,8 +2,8 @@ apiVersion: v2
 name: policyd
 description: Postfix policy service that limits the mail a mailbox sends and receives in one hour
 type: application
-version: 0.1.0-dev.2
-appVersion: "0.1.0-dev.2"
+version: 0.1.0-dev.3
+appVersion: "0.1.0-dev.3"
 home: https://yarilomail.org
 sources:
   - https://github.com/yarilomail/policyd

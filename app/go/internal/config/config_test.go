@@ -20,6 +20,7 @@ func TestDefaultsAreTheDecidedValues(t *testing.T) {
 		c.OnRedisError != "dunno" || c.RequestMaxBytes != 65536 || c.RequestMaxAttributes != 100 ||
 		c.ConnIdleTimeout.D() != 330*time.Second || c.ConnMax != 1024 || c.ShutdownDrain.D() != 10*time.Second ||
 		c.ErrorLogInterval.D() != 60*time.Second ||
+		c.SQLDriver != "" || c.SQLTimeout.D() != 2*time.Second || c.SQLCacheTTL.D() != 60*time.Second || c.SQLMaxConns != 10 ||
 		c.SendRefusedAction != "450 4.7.1 Sending limit reached, try again later" ||
 		c.DeferAction != "451 4.3.0 Rate limit service unavailable" {
 		t.Fatalf("defaults = %+v", c)
@@ -133,5 +134,51 @@ func TestRedisAddrWithAPasswordIsRefused(t *testing.T) {
 	}
 	if _, err := Parse([]byte("redis_addr: redis://redis:6379/0\nredis_password: ${POLICYD_TEST_PW}\n")); err != nil && !strings.Contains(err.Error(), "POLICYD_TEST_PW") {
 		t.Errorf("redis_addr without user info: %v", err)
+	}
+}
+
+// The database keys (owner, 2026-12-24): each check names its key, and the
+// DSN is never in a message.
+func TestDatabaseKeys(t *testing.T) {
+	t.Setenv("POLICYD_TEST_DSN", "user:s3cret@tcp(db:3306)/mail")
+	db := minimal + "sql_driver: mysql\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: \"SELECT 1 WHERE %s = %d\"\n"
+	c, err := Parse([]byte(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SQLDSN != "user:s3cret@tcp(db:3306)/mail" {
+		t.Fatalf("sql_dsn = %q, want the value of the variable", c.SQLDSN)
+	}
+	for _, tc := range []struct{ name, extra, key string }{
+		{"unknown driver", minimal + "sql_driver: oracle\n", "sql_driver"},
+		{"driver without dsn", minimal + "sql_driver: sqlite\nlimits_sql_query: SELECT %s\n", "sql_dsn"},
+		{"dsn variable not set", minimal + "sql_driver: sqlite\nsql_dsn: ${POLICYD_NOT_SET_DSN}\nlimits_sql_query: SELECT %s\n", "sql_dsn"},
+		{"driver without query", minimal + "sql_driver: sqlite\nsql_dsn: ${POLICYD_TEST_DSN}\n", "limits_sql_query"},
+		{"query without driver", minimal + "limits_sql_query: SELECT %s\n", "limits_sql_query"},
+		{"query without %s", db + "limits_sql_query: SELECT %d\n", "limits_sql_query"},
+		{"unknown placeholder", db + "limits_sql_query: SELECT %s %u\n", "limits_sql_query"},
+		{"sql_timeout 0", db + "sql_timeout: 0s\n", "sql_timeout"},
+		{"sql_cache_ttl below 0", db + "sql_cache_ttl: -1s\n", "sql_cache_ttl"},
+		{"sql_max_conns 0", db + "sql_max_conns: 0\n", "sql_max_conns"},
+		{"sql_max_conns over conn_max", db + "conn_max: 5\nsql_max_conns: 6\n", "sql_max_conns"},
+	} {
+		_, err := Parse([]byte(tc.extra))
+		if err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%s: %v, want an error naming %s", tc.name, err, tc.key)
+		}
+		if err != nil && strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: the error shows the DSN: %v", tc.name, err)
+		}
+	}
+	if _, err := Parse([]byte(minimal + "sql_driver: mysql\nsql_dsn: \"user:s3cret@tcp(db)/mail\"\nlimits_sql_query: SELECT %s\n")); err == nil ||
+		!strings.Contains(err.Error(), "sql_dsn must be ${ENV}") || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("a DSN in the file: %v, want it refused without its value", err)
+	}
+	// Boundaries pass: sql_max_conns equal to conn_max, cache off, and the
+	// upper bound only with a database.
+	for _, ok := range []string{db + "conn_max: 5\nsql_max_conns: 5\nsql_cache_ttl: 0s\n", minimal + "conn_max: 1\n"} {
+		if _, err := Parse([]byte(ok)); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
 	}
 }

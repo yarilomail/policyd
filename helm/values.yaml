@@ -39,6 +39,18 @@ config:
   conn_max: 1024
   shutdown_drain: 10s
   error_log_interval: 60s
+  # The user database: mailbox and domain limits. Empty sql_driver: the
+  # global limit for every mailbox. The DSN comes from sql.dsnSecret only.
+  sql_driver: ""                 # mysql, postgres or sqlite
+  # One row with policyd_enabled, policyd_send_mailbox, policyd_receive_mailbox,
+  # policyd_send_domain, policyd_receive_domain; %s is the address, %d its
+  # domain, both bound as parameters.
+  limits_sql_query: ""
+  sql_timeout: 2s
+  # Each address costs at most one query in this time; 0 turns the cache off.
+  sql_cache_ttl: 60s
+  # Database connections of one pod; 1 to conn_max.
+  sql_max_conns: 10
 
 # Passwords come from Secrets only; the chart passes them as environment
 # variables and the configuration names the variables.
@@ -49,6 +61,12 @@ redis:
   sentinelPasswordSecret:
     name: ""
     key: password
+
+# The DSN of the user database, with a read-only user.
+sql:
+  dsnSecret:
+    name: ""
+    key: dsn
 
 # Who may reach the policy port. Needs a CNI that enforces NetworkPolicy.
 # The policy protocol has no authentication, so with the policy on,
