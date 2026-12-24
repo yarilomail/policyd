@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -169,6 +170,11 @@ func (c Config) Check() error {
 	}
 	if c.RedisAddr == "" {
 		add("redis_addr must be set (redis://host:port/db)")
+	} else if u, err := url.Parse(c.RedisAddr); err != nil {
+		// The parse error repeats the value, which can hold a password.
+		add("redis_addr is not a valid URL (redis://host:port/db)")
+	} else if u.User != nil {
+		add("redis_addr must not carry user info: set the password in redis_password as ${ENV}")
 	}
 	if len(c.SentinelAddrs) > 0 && c.SentinelMaster == "" {
 		add("sentinel_master must be set with sentinel_addrs")

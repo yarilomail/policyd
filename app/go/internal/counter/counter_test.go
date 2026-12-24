@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -315,20 +316,29 @@ func TestClientOptions(t *testing.T) {
 	if _, err := NewClient(ClientOptions{Addr: "not a url"}); err == nil {
 		t.Fatal("bad redis_addr accepted")
 	}
-	c, err := NewClient(ClientOptions{Addr: "redis://:frompath@127.0.0.1:6379/3", Password: "fromkey",
-		SentinelAddrs: []string{"127.0.0.1:26379"}, SentinelMaster: "m", OpTimeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := NewClient(ClientOptions{Addr: "redis://:s3cret@127.0.0.1:bad/0"}); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("bad redis_addr error = %v: want an error without the password", err)
 	}
-	_ = c.Close()
-	d, err := NewClient(ClientOptions{Addr: "redis://127.0.0.1:6379/3", Password: "fromkey", OpTimeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
+	// The pool is conn_max connections, commands and pipelines alike, and a
+	// request waits redis_op_timeout for one; in both client forms.
+	for _, o := range []ClientOptions{
+		{Addr: "redis://127.0.0.1:6379/3", Password: "fromkey", OpTimeout: time.Second, PoolSize: 1024},
+		{Addr: "redis://127.0.0.1:6379/3", Password: "fromkey", OpTimeout: time.Second, PoolSize: 1024,
+			SentinelAddrs: []string{"127.0.0.1:26379"}, SentinelMaster: "m"},
+	} {
+		c, err := NewClient(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := c.(*redis.Client).Options()
+		if got.Password != "fromkey" || got.DB != 3 || got.ReadTimeout != time.Second || got.MaxRetries > 0 || got.DialerRetries != 1 {
+			t.Errorf("sentinel %v: password %q db %d read %v retries %d dial %d", o.SentinelAddrs, got.Password, got.DB, got.ReadTimeout, got.MaxRetries, got.DialerRetries)
+		}
+		if got.PoolSize != 1024 || got.PoolTimeout != time.Second || got.PipelinePoolSize >= 0 {
+			t.Errorf("sentinel %v: pool %d wait %v pipeline pool %d, want 1024, 1s and none", o.SentinelAddrs, got.PoolSize, got.PoolTimeout, got.PipelinePoolSize)
+		}
+		_ = c.Close()
 	}
-	if o := d.(*redis.Client).Options(); o.Password != "fromkey" || o.DB != 3 || o.ReadTimeout != time.Second || o.MaxRetries > 0 || o.DialerRetries != 1 {
-		t.Fatalf("options = password %q db %d read %v retries %d dial %d", o.Password, o.DB, o.ReadTimeout, o.MaxRetries, o.DialerRetries)
-	}
-	_ = d.Close()
 }
 
 func TestTTLAtTheEndOfTheHour(t *testing.T) {

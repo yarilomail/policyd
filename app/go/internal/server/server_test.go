@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -195,9 +196,9 @@ func TestRequestsTheCounterDoesNotSee(t *testing.T) {
 		mod                 func(policy.Request)
 	}{
 		{"no sasl_username", "", "unauthenticated", func(r policy.Request) { r["sasl_username"] = "" }},
-		{"sasl_username is not an address", "", "error", func(r policy.Request) { r["sasl_username"] = "alice" }},
-		{"address too long", "", "error", func(r policy.Request) { r["sasl_username"] = strings.Repeat("a", 316) + "@b.cd" }},
-		{"space in address", "", "error", func(r policy.Request) { r["sasl_username"] = "a b@c.d" }},
+		{"login too long", "", "error", func(r policy.Request) { r["sasl_username"] = strings.Repeat("a", 316) + "@b.cd" }},
+		{"space in login", "", "error", func(r policy.Request) { r["sasl_username"] = "a b@c.d" }},
+		{"control byte in login", "", "error", func(r policy.Request) { r["sasl_username"] = "a\x01b" }},
 		{"no recipient_count at the end", "", "error", func(r policy.Request) { r["recipient_count"] = "" }},
 		{"recipient_count 0", "", "error", func(r policy.Request) { r["recipient_count"] = "0" }},
 		{"send_limit 0 is no limit", "send_limit: 0\n", "allowed", func(policy.Request) {}},
@@ -217,19 +218,44 @@ func TestRequestsTheCounterDoesNotSee(t *testing.T) {
 			t.Errorf("%s: result %s = %v, want 1", tc.name, tc.result, v)
 		}
 	}
-	if a, ok := normalizeAddress("<Bob@X.org>"); !ok || a != "bob@x.org" {
-		t.Errorf("normalizeAddress(<Bob@X.org>) = %q, %v", a, ok)
+	if a, ok := normalizeLogin("<Bob@X.org>"); !ok || a != "bob@x.org" {
+		t.Errorf("normalizeLogin(<Bob@X.org>) = %q, %v", a, ok)
 	}
-	if _, ok := normalizeAddress(strings.Repeat("a", 314) + "@b.cd"); !ok {
-		t.Error("an address of 320 bytes was refused")
+	if _, ok := normalizeLogin(strings.Repeat("a", 314) + "@b.cd"); !ok {
+		t.Error("a login of 320 bytes was refused")
 	}
-	if _, ok := normalizeAddress("a@"); ok {
-		t.Error("an address without a domain was accepted")
+	if _, ok := normalizeLogin(strings.Repeat("a", 321)); ok {
+		t.Error("a login of 321 bytes was accepted")
+	}
+}
+
+// A login without "@" is the identity of a sender as any other: it is counted
+// by its lower-case form and stops at the global limit.
+func TestLoginWithoutAtIsCountedUnderTheGlobalLimit(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, m, _ := newHandler(t, "send_limit: 2\n", fc)
+	var cs connState
+	r := sendReq("END-OF-MESSAGE")
+	r["sasl_username"], r["recipient_count"] = "Alice", "2"
+	if a := h.Handle(context.Background(), r, &cs); a != "DUNNO" {
+		t.Fatalf("first message = %q", a)
+	}
+	fc.res = counter.Result{Allowed: false, Used: 2}
+	r["recipient_count"] = "1"
+	if a := h.Handle(context.Background(), r, &cs); a != "450 4.7.1 Sending limit reached, try again later" {
+		t.Fatalf("message over the limit = %q", a)
+	}
+	want := []call{{"add", "alice", 2, 2}, {"add", "alice", 1, 2}}
+	if len(fc.calls) != 2 || fc.calls[0] != want[0] || fc.calls[1] != want[1] {
+		t.Fatalf("calls = %+v, want %+v", fc.calls, want)
+	}
+	if v := testutil.ToFloat64(m.Refusals.WithLabelValues("send", "global")); v != 1 {
+		t.Fatalf("refusals = %v, want 1", v)
 	}
 }
 
 // startServer serves on a free port and returns its address and a stop function.
-func startServer(t *testing.T, extra string, fc *fakeCounter) (string, *Metrics, *logBuf, func() error) {
+func startServer(t *testing.T, extra string, fc Counter) (string, *Metrics, *logBuf, func() error) {
 	t.Helper()
 	cfg := testConfig(t, extra)
 	lb := &logBuf{}
@@ -357,6 +383,58 @@ func TestShutdownWaitsForARequestThenCloses(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve did not return after the drain")
+	}
+}
+
+// A request that waits on Redis when SIGTERM comes is answered from the
+// counter: the shutdown does not cancel its Redis commands. Redis holds the
+// writes with CLIENT PAUSE; the message goes over the limit, so policyd sends
+// a second command (the DECRBY) after the shutdown began.
+func TestShutdownDoesNotCancelARequestOnRedis(t *testing.T) {
+	url := os.Getenv("POLICYD_TEST_REDIS")
+	if url == "" {
+		if os.Getenv("POLICYD_REQUIRE_REDIS") == "1" {
+			t.Fatal("POLICYD_TEST_REDIS is not set and POLICYD_REQUIRE_REDIS=1")
+		}
+		t.Skip("POLICYD_TEST_REDIS is not set")
+	}
+	rdb, err := counter.NewClient(counter.ClientOptions{Addr: url, OpTimeout: 5 * time.Second, PoolSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
+	prefix := fmt.Sprintf("test:%s:%d:", t.Name(), time.Now().UnixNano())
+	c := counter.New(rdb, prefix, "send", 5*time.Second)
+	addr, m, _, stop := startServer(t, "send_limit: 1\nshutdown_drain: 5s\nredis_op_timeout: 5s\n", c)
+	conn, r := dial(t, addr)
+	eom := "request=smtpd_access_policy\npolicy_context=send\nprotocol_state=END-OF-MESSAGE\nsasl_username=a@b.cd\nrecipient_count=1\n\n"
+	_, _ = io.WriteString(conn, eom)
+	if l, _ := r.ReadString('\n'); l != "action=DUNNO\n" {
+		t.Fatalf("first message = %q", l)
+	}
+	_, _ = r.ReadString('\n')
+	if err := rdb.Do(context.Background(), "CLIENT", "PAUSE", "500", "WRITE").Err(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, eom)
+	time.Sleep(100 * time.Millisecond)
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	if l, _ := r.ReadString('\n'); l != "action=450 4.7.1 Sending limit reached, try again later\n" {
+		t.Fatalf("the message in flight at shutdown got %q", l)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 0 {
+		t.Fatalf("backend errors = %v, want 0", v)
+	}
+	keys, _ := rdb.Keys(context.Background(), prefix+"send:*").Result()
+	if len(keys) != 1 {
+		t.Fatalf("keys = %v", keys)
+	}
+	if n, _ := rdb.Get(context.Background(), keys[0]).Int(); n != 1 {
+		t.Fatalf("counter = %d, want 1: the refused message must be taken back", n)
 	}
 }
 

@@ -89,9 +89,9 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 	if raw == "" {
 		return dunno, resultUnauthenticated
 	}
-	mailbox, ok := normalizeAddress(raw)
+	mailbox, ok := normalizeLogin(raw)
 	if !ok {
-		h.log.Debug("policyd: sasl_username is not an address", "sasl_username", raw, "instance", req["instance"])
+		h.log.Debug("policyd: sasl_username is too long or has a control byte", "sasl_username", raw, "instance", req["instance"])
 		return dunno, resultError
 	}
 	limit := h.cfg.SendLimit
@@ -144,12 +144,13 @@ func stateLabel(s string) string {
 	return "unknown"
 }
 
-// normalizeAddress makes the counter key of an address: lower case, without
-// angle brackets, at most maxAddressBytes, with an "@" and no control byte or
-// space.
-func normalizeAddress(s string) (string, bool) {
+// normalizeLogin makes the counter key of a SASL login: lower case, without
+// angle brackets, at most maxAddressBytes and with no control byte or space.
+// The login is the identity of the sender, so a login without "@" is counted
+// too.
+func normalizeLogin(s string) (string, bool) {
 	s = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "<"), ">")
-	if s == "" || len(s) > maxAddressBytes || strings.IndexByte(s, '@') <= 0 || strings.HasSuffix(s, "@") {
+	if s == "" || len(s) > maxAddressBytes {
 		return "", false
 	}
 	for i := 0; i < len(s); i++ {

@@ -123,7 +123,11 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 			s.readFailed(conn, err)
 			return
 		}
-		action := s.handler.Handle(ctx, req, &cs)
+		// The shutdown does not cancel a request that is being answered:
+		// shutdown_drain gives it time, redis_op_timeout bounds it.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.RedisOpTimeout.D())
+		action := s.handler.Handle(rctx, req, &cs)
+		cancel()
 		if err := policy.WriteAction(w, action); err != nil {
 			s.log.Warn("policyd: cannot write the reply", "err", err, "remote", conn.RemoteAddr().String())
 			return

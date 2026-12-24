@@ -112,3 +112,26 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Fatal("Load of a missing file = nil")
 	}
 }
+
+// A password in redis_addr would sit in the file and the ConfigMap; it is
+// refused, and the message never repeats it.
+func TestRedisAddrWithAPasswordIsRefused(t *testing.T) {
+	for _, addr := range []string{
+		"redis://s3cret@redis:6379/0",
+		"redis://:s3cret@redis:6379/0",
+		"redis://user:s3cret@redis:6379/0",
+		"redis://:s3cret@redis:bad/0",
+	} {
+		_, err := Parse([]byte("redis_addr: " + addr + "\n"))
+		if err == nil {
+			t.Errorf("%s accepted", addr)
+			continue
+		}
+		if !strings.Contains(err.Error(), "redis_addr") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: error %q must name redis_addr and not the password", addr, err)
+		}
+	}
+	if _, err := Parse([]byte("redis_addr: redis://redis:6379/0\nredis_password: ${POLICYD_TEST_PW}\n")); err != nil && !strings.Contains(err.Error(), "POLICYD_TEST_PW") {
+		t.Errorf("redis_addr without user info: %v", err)
+	}
+}

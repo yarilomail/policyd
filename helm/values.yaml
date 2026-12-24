@@ -21,7 +21,7 @@ config:
   # Recipients each mailbox sends to in one clock hour; 0 is no limit.
   send_limit: 300
   key_prefix: "yarilo:policyd:"
-  redis_addr: ""                 # redis://host:port/db; required
+  redis_addr: ""                 # redis://host:port/db; required; no user or password here (redis_password)
   sentinel_addrs: []
   sentinel_master: ""
   sentinel_user: ""

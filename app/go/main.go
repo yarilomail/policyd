@@ -56,7 +56,7 @@ func run(args []string, out io.Writer) error {
 		Addr: cfg.RedisAddr, Password: cfg.RedisPassword,
 		SentinelAddrs: cfg.SentinelAddrs, SentinelMaster: cfg.SentinelMaster,
 		SentinelUser: cfg.SentinelUser, SentinelPassword: cfg.SentinelPassword,
-		OpTimeout: cfg.RedisOpTimeout.D(),
+		OpTimeout: cfg.RedisOpTimeout.D(), PoolSize: cfg.ConnMax,
 	})
 	if err != nil {
 		return err
