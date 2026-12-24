@@ -17,10 +17,15 @@
 # exists, it stops.
 #
 # Usage:
-#   KUBECONFIG=~/.kube/ihorru-sbox-nc.yaml bash hack/stand/secrets.sh
+#   KUBECONFIG=<kubeconfig of the stand> bash hack/stand/secrets.sh
 #
 # A source Secret with more than one key needs the key named:
 #   REDIS_SRC_KEY=<key> SENTINEL_SRC_KEY=<key>
+#
+# The Secrets are applied server-side: no last-applied-configuration
+# annotation, which would hold a copy of the value. At the end the script reads
+# the annotation names (never the values) of the four Secrets and stops when
+# one has it.
 #
 # Needs kubectl, jq and openssl.
 set -euo pipefail
@@ -61,7 +66,7 @@ copy() {
       '{apiVersion: "v1", kind: "Secret", type: "Opaque",
         metadata: {name: $name, namespace: $ns, labels: {"app.kubernetes.io/part-of": "policyd"}},
         data: {password: .data[$key]}}' 2>/dev/null |
-    k apply -f - >/dev/null 2>&1
+    k apply --server-side --field-manager=policyd-stand-secrets -f - >/dev/null 2>&1
   local st=("${PIPESTATUS[@]}")
   set -e
   [ "${st[0]}" -eq 0 ] || fail "$dname: reading $sns/$sname"
@@ -73,6 +78,24 @@ copy() {
 copy redis redis-password "${REDIS_SRC_KEY:-}" policyd-redis-password
 copy redis valkey-sentinel "${SENTINEL_SRC_KEY:-}" policyd-redis-sentinel-password
 
+# no_last_applied <namespace> <name>: stops when the Secret has the
+# last-applied-configuration annotation. Reads the annotation names only.
+no_last_applied() {
+  local names
+  names=$(k -n "$1" get secret "$2" -o json 2>/dev/null | jq -r '.metadata.annotations // {} | keys | join(",")' 2>/dev/null) ||
+    fail "$1/$2: cannot read the annotation names"
+  case ",$names," in
+    *",kubectl.kubernetes.io/last-applied-configuration,"*) fail "$1/$2: has the last-applied-configuration annotation" ;;
+  esac
+}
+check_all() {
+  no_last_applied "$NS" policyd-redis-password
+  no_last_applied "$NS" policyd-redis-sentinel-password
+  no_last_applied "$NS" policyd-sql
+  no_last_applied "$DB_NS" policyd-db-user
+  echo "no last-applied-configuration annotation on the four Secrets"
+}
+
 # The database user: one password for both Secrets, made once.
 have_dsn=0; have_user=0
 exists "$NS" policyd-sql && have_dsn=1
@@ -80,6 +103,7 @@ exists "$DB_NS" policyd-db-user && have_user=1
 if [ "$have_dsn" -eq 1 ] && [ "$have_user" -eq 1 ]; then
   echo "$NS/policyd-sql: dsn (kept)"
   echo "$DB_NS/policyd-db-user: password (kept)"
+  check_all
   exit 0
 fi
 [ "$have_dsn" -eq 0 ] && [ "$have_user" -eq 0 ] ||
@@ -95,7 +119,7 @@ openssl rand -hex 24 2>/dev/null |
        {apiVersion: "v1", kind: "Secret", type: "Opaque",
         metadata: {name: "policyd-db-user", namespace: $dbns, labels: {"app.kubernetes.io/part-of": "policyd"}},
         stringData: {password: .}}]}' 2>/dev/null |
-  k apply -f - >/dev/null 2>&1
+  k apply --server-side --field-manager=policyd-stand-secrets -f - >/dev/null 2>&1
 st=("${PIPESTATUS[@]}")
 set -e
 [ "${st[0]}" -eq 0 ] || fail "policyd-sql: making the password"
@@ -103,3 +127,4 @@ set -e
 [ "${st[2]}" -eq 0 ] || fail "policyd-sql: kubectl apply"
 echo "$NS/policyd-sql: dsn"
 echo "$DB_NS/policyd-db-user: password"
+check_all
