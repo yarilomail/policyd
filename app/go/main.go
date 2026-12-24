@@ -13,9 +13,13 @@ import (
 var version = "dev"
 
 func main() {
-	run(os.Stdout)
+	if err := run(os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "yarilo-policyd:", err)
+		os.Exit(1)
+	}
 }
 
-func run(w io.Writer) {
-	fmt.Fprintf(w, "yarilo-policyd %s\n", version)
+func run(w io.Writer) error {
+	_, err := fmt.Fprintf(w, "yarilo-policyd %s\n", version)
+	return err
 }
