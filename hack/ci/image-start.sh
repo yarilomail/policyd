@@ -21,7 +21,10 @@ tmp=$(mktemp -d)
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
 trap cleanup EXIT
 
-helm template t helm/ --show-only templates/deployment.yaml > "$tmp/deploy.yaml"
+# The chart's defaults with the two values it cannot render without; the
+# admin port is off, since it needs a certificate of the internal CA.
+helm template t helm/ --show-only templates/deployment.yaml \
+  --set admin.enabled=false --set-string config.redis_addr="$redis" > "$tmp/deploy.yaml"
 yq -o=json '.spec.template.spec.containers[0].command // []' "$tmp/deploy.yaml" > "$tmp/command.json"
 yq -o=json '.spec.template.spec.containers[0].args // []' "$tmp/deploy.yaml" > "$tmp/args.json"
 mapfile -t command < <(yq -r '.[]' "$tmp/command.json")
