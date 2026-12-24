@@ -51,8 +51,6 @@ config:
   metrics_read_header_timeout: 10s
   # Recipients each mailbox sends to in one clock hour; 0 is no limit.
   send_limit: 300
-  # CI proof only, reverted in the next commit: a key the binary does not know.
-  not_a_policyd_key: 1
   # Messages each mailbox receives in one clock hour, counted at RCPT on the
   # mailbox the recipient resolves to; 0 is no limit.
   receive_limit: 1000
