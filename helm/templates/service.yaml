@@ -12,10 +12,6 @@ spec:
       port: {{ .Values.policyPort }}
       targetPort: policy
       protocol: TCP
-    - name: admin
-      port: {{ .Values.adminPort }}
-      targetPort: admin
-      protocol: TCP
     - name: metrics
       port: {{ .Values.metricsPort }}
       targetPort: metrics

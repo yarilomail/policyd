@@ -1,0 +1,217 @@
+// Package config loads the policyd configuration file: defaults, the file,
+// then the checks that refuse a configuration policyd cannot run with.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Duration is a time.Duration written in the file as a Go duration ("2s").
+type Duration time.Duration
+
+// UnmarshalYAML reads a duration string.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return fmt.Errorf("want a duration such as \"2s\": %w", err)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Config is the whole file. Every behaviour value is here; the code has none.
+type Config struct {
+	Listen                   string   `yaml:"listen"`
+	MetricsListen            string   `yaml:"metrics_listen"`
+	MetricsReadHeaderTimeout Duration `yaml:"metrics_read_header_timeout"`
+
+	// SendLimit is the global sending limit: recipients for each clock hour.
+	// 0 is no limit.
+	SendLimit int64 `yaml:"send_limit"`
+
+	KeyPrefix        string   `yaml:"key_prefix"`
+	RedisAddr        string   `yaml:"redis_addr"`
+	RedisPassword    string   `yaml:"redis_password"`
+	SentinelAddrs    []string `yaml:"sentinel_addrs"`
+	SentinelMaster   string   `yaml:"sentinel_master"`
+	SentinelUser     string   `yaml:"sentinel_user"`
+	SentinelPassword string   `yaml:"sentinel_password"`
+	RedisOpTimeout   Duration `yaml:"redis_op_timeout"`
+
+	// OnRedisError is "dunno" (let the mail through) or "defer".
+	OnRedisError      string `yaml:"on_redis_error"`
+	DeferAction       string `yaml:"defer_action"`
+	SendRefusedAction string `yaml:"send_refused_action"`
+
+	RequestMaxBytes      int      `yaml:"request_max_bytes"`
+	RequestMaxAttributes int      `yaml:"request_max_attributes"`
+	ConnIdleTimeout      Duration `yaml:"conn_idle_timeout"`
+	ConnMax              int      `yaml:"conn_max"`
+	ShutdownDrain        Duration `yaml:"shutdown_drain"`
+	ErrorLogInterval     Duration `yaml:"error_log_interval"`
+}
+
+// Defaults are the values the owner decided on 2026-12-24 (docs-internal#560).
+func Defaults() Config {
+	return Config{
+		Listen:                   ":12341",
+		MetricsListen:            ":8081",
+		MetricsReadHeaderTimeout: Duration(10 * time.Second),
+		SendLimit:                300,
+		KeyPrefix:                "yarilo:policyd:",
+		RedisOpTimeout:           Duration(2 * time.Second),
+		OnRedisError:             "dunno",
+		DeferAction:              "451 4.3.0 Rate limit service unavailable",
+		SendRefusedAction:        "450 4.7.1 Sending limit reached, try again later",
+		RequestMaxBytes:          65536,
+		RequestMaxAttributes:     100,
+		ConnIdleTimeout:          Duration(330 * time.Second),
+		ConnMax:                  1024,
+		ShutdownDrain:            Duration(10 * time.Second),
+		ErrorLogInterval:         Duration(60 * time.Second),
+	}
+}
+
+// Load reads path over the defaults and checks the result. A key the file
+// names that policyd does not know is an error.
+func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return Parse(raw)
+}
+
+// Parse is Load on bytes.
+func Parse(raw []byte) (Config, error) {
+	c := Defaults()
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil && !errors.Is(err, errEOF) {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	var err error
+	if c.RedisPassword, err = expandSecret("redis_password", c.RedisPassword); err != nil {
+		return Config{}, err
+	}
+	if c.SentinelPassword, err = expandSecret("sentinel_password", c.SentinelPassword); err != nil {
+		return Config{}, err
+	}
+	if err := c.Check(); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
+
+// errEOF is what the decoder returns for an empty file: all defaults.
+var errEOF = func() error {
+	var v struct{}
+	return yaml.NewDecoder(bytes.NewReader(nil)).Decode(&v)
+}()
+
+var envRef = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+
+// expandSecret allows a secret only as ${ENV}: the value never sits in the
+// file, and the error names the key, not the value.
+func expandSecret(key, v string) (string, error) {
+	if v == "" {
+		return "", nil
+	}
+	m := envRef.FindStringSubmatch(v)
+	if m == nil {
+		return "", fmt.Errorf("config: %s must be ${ENV}, the name of an environment variable set from a Secret", key)
+	}
+	return os.Getenv(m[1]), nil
+}
+
+var actionCode = regexp.MustCompile(`^4[0-9]{2} `)
+
+// Check refuses a configuration policyd cannot run with. Each message names
+// the keys it is about.
+func (c Config) Check() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("config: "+format, a...)) }
+
+	for _, l := range []struct{ key, v string }{{"listen", c.Listen}, {"metrics_listen", c.MetricsListen}} {
+		if l.v == "" {
+			add("%s must be set", l.key)
+		} else if _, _, err := net.SplitHostPort(l.v); err != nil {
+			add("%s %q: %v", l.key, l.v, err)
+		}
+	}
+	if c.Listen != "" && c.Listen == c.MetricsListen {
+		add("listen and metrics_listen must differ, both are %q", c.Listen)
+	}
+	if c.MetricsReadHeaderTimeout <= 0 {
+		add("metrics_read_header_timeout must be above 0")
+	}
+	if c.SendLimit < 0 {
+		add("send_limit %d: want 0 (no limit) or more", c.SendLimit)
+	}
+	if c.KeyPrefix == "" || !strings.HasSuffix(c.KeyPrefix, ":") {
+		add("key_prefix %q must be set and end in \":\"", c.KeyPrefix)
+	}
+	if c.RedisAddr == "" {
+		add("redis_addr must be set (redis://host:port/db)")
+	} else if u, err := url.Parse(c.RedisAddr); err != nil {
+		// The parse error repeats the value, which can hold a password.
+		add("redis_addr is not a valid URL (redis://host:port/db)")
+	} else if u.User != nil {
+		add("redis_addr must not carry user info: set the password in redis_password as ${ENV}")
+	}
+	if len(c.SentinelAddrs) > 0 && c.SentinelMaster == "" {
+		add("sentinel_master must be set with sentinel_addrs")
+	}
+	if c.RedisOpTimeout <= 0 {
+		add("redis_op_timeout must be above 0")
+	}
+	switch c.OnRedisError {
+	case "dunno", "defer":
+	default:
+		add("on_redis_error %q: want dunno or defer", c.OnRedisError)
+	}
+	for _, a := range []struct{ key, v string }{{"defer_action", c.DeferAction}, {"send_refused_action", c.SendRefusedAction}} {
+		if !actionCode.MatchString(a.v) {
+			add("%s %q must start with a 4xx code and a space: a temporary refusal only", a.key, a.v)
+		}
+		if strings.ContainsAny(a.v, "\r\n") {
+			add("%s must be one line", a.key)
+		}
+	}
+	if c.RequestMaxBytes < 4096 {
+		add("request_max_bytes %d: want 4096 or more", c.RequestMaxBytes)
+	}
+	if c.RequestMaxAttributes < 40 {
+		add("request_max_attributes %d: want 40 or more", c.RequestMaxAttributes)
+	}
+	if c.ConnIdleTimeout <= 0 {
+		add("conn_idle_timeout must be above 0")
+	}
+	if c.ConnMax < 1 {
+		add("conn_max %d: want 1 or more", c.ConnMax)
+	}
+	if c.ShutdownDrain <= 0 {
+		add("shutdown_drain must be above 0")
+	}
+	if c.ErrorLogInterval <= 0 {
+		add("error_log_interval must be above 0")
+	}
+	return errors.Join(errs...)
+}
