@@ -1,23 +1,32 @@
 ## policyd on the stand: release policyd in the namespace yarilo-relay,
-## next to relay-mta and relay-mx.
+## next to relay-mta and relay-mx. The tag is always a fixed X.Y.Z-dev.N of
+## GHCR, given on the command line; this file names no tag.
 ##
 ##   helm upgrade --install policyd helm/ -n yarilo-relay \
-##     -f helm_values/values-sandbox.yaml
+##     -f helm_values/values-sandbox.yaml --set image.tag=<X.Y.Z-dev.N>
 ##
-## Made outside git, once, in yarilo-relay (values never in this file):
-##   policyd-redis-password           key password  - redis-password of the redis namespace
-##   policyd-redis-sentinel-password  key password  - valkey-sentinel of the redis namespace
-##   policyd-sql                      key dsn       - the read-only user policyd of the stand
-##                                                    database (yarilo, step 5 #1):
-##                                                    policyd:<password>@tcp(mysql.db.svc.cluster.local:3306)/yarilo
-##   yarilo-internal-ca                              - already copied from yarilo-sb for relay-mta
-##                                                    (yarilo-postfix README)
+## The report prints the tag that runs:
+##   kubectl -n yarilo-relay get deploy policyd -o jsonpath='{.spec.template.spec.containers[0].image}'
+##
+## Made outside git, once, in yarilo-relay (values never in this file). Each
+## value comes on stdin, never as an argument:
+##   kubectl -n yarilo-relay create secret generic policyd-redis-password --from-file=password=/dev/stdin
+##     - redis-password of the redis namespace
+##   kubectl -n yarilo-relay create secret generic policyd-redis-sentinel-password --from-file=password=/dev/stdin
+##     - valkey-sentinel of the redis namespace
+##   kubectl -n yarilo-relay create secret generic policyd-sql --from-file=dsn=/dev/stdin
+##     - the read-only user policyd of the stand database (yarilo, step 5 #1):
+##       policyd:<password>@tcp(mysql.db.svc.cluster.local:3306)/yarilo
+##   yarilo-internal-ca - already copied from yarilo-sb for relay-mta
+##     (yarilo-postfix README)
+## For example: kubectl -n redis get secret <name> -o jsonpath='{.data.<key>}' | base64 -d \
+##   | kubectl -n yarilo-relay create secret generic ... --from-file=password=/dev/stdin
+## so the value is not on the screen, in the shell history or in the process list.
 
 image:
-  # The develop image of GHCR; the stand pins the tag of the run.
+  # The develop images of GHCR; the tag comes from --set image.tag.
   repository: ghcr.io/yarilomail/policyd
-  tag: develop
-  pullPolicy: Always
+  pullPolicy: IfNotPresent
 
 replicaCount: 2
 
