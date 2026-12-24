@@ -30,6 +30,10 @@ type Decision struct {
 	// Cached is true when this request made no query: the answer came from
 	// the cache or from the query of another request for the same address.
 	Cached bool
+	// Mailbox and Domain are the two levels of the database (not set: NULL,
+	// no row, or no answer); Global is the limit of the configuration.
+	Mailbox, Domain Value
+	Global          int64
 }
 
 // Resolver gives the limits of a mailbox: the cascade over the row of the
@@ -71,15 +75,15 @@ func (r *Resolver) Receive(ctx context.Context, mailbox string) Decision {
 
 func (r *Resolver) decide(ctx context.Context, mailbox string, global int64, pin func(Row) bool, levels func(Row) (Value, Value)) Decision {
 	if r.src == nil {
-		return Decision{Enabled: true, Limit: global, Level: LevelGlobal}
+		return Decision{Enabled: true, Limit: global, Level: LevelGlobal, Global: global}
 	}
 	e, err, cached := r.c.get(ctx, mailbox, func(ctx context.Context) (Row, error) { return r.src.Lookup(ctx, mailbox) }, policy[Row]{pin: pin})
 	if !e.good {
-		return Decision{Enabled: true, Limit: global, Level: LevelGlobal, Err: err, Cached: cached}
+		return Decision{Enabled: true, Limit: global, Level: LevelGlobal, Err: err, Cached: cached, Global: global}
 	}
 	row := e.v
-	d := Decision{Enabled: !row.Enabled.Set || row.Enabled.N != 0, Err: err, Cached: cached}
 	mb, dom := levels(row)
+	d := Decision{Enabled: !row.Enabled.Set || row.Enabled.N != 0, Err: err, Cached: cached, Mailbox: mb, Domain: dom, Global: global}
 	switch {
 	case mb.Set:
 		d.Limit, d.Level = mb.N, LevelMailbox

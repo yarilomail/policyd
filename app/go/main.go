@@ -15,9 +15,11 @@ import (
 	"os/signal"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/yarilomail/policyd/internal/admin"
 	"github.com/yarilomail/policyd/internal/config"
 	"github.com/yarilomail/policyd/internal/counter"
 	"github.com/yarilomail/policyd/internal/limits"
@@ -125,11 +127,33 @@ func run(args []string, out io.Writer) error {
 		}
 	}()
 
+	// The admin port: TLS with a client certificate and a bearer token, or
+	// off with an empty admin_listen. No message shows the token or a path.
+	var as *http.Server
+	if cfg.AdminListen != "" {
+		tc, err := admin.TLSConfig(cfg.AdminTLSCert, cfg.AdminTLSKey, cfg.AdminTLSCA, cfg.AdminTLSRoles, log)
+		if err != nil {
+			return err
+		}
+		as = &http.Server{Addr: cfg.AdminListen, Handler: admin.Handler(h, cfg.AdminToken, time.Now().UTC(), cfg.RequestMaxBytes),
+			TLSConfig: tc, ReadHeaderTimeout: cfg.AdminReadHeaderTimeout.D(),
+			ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug)}
+		aln, err := net.Listen("tcp", cfg.AdminListen)
+		if err != nil {
+			return fmt.Errorf("admin_listen: %w", err)
+		}
+		go func() {
+			if err := as.ServeTLS(aln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("policyd: admin server stopped", "err", err)
+			}
+		}()
+	}
+
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen,
+	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen, "admin_listen", cfg.AdminListen,
 		"send_limit", cfg.SendLimit, "receive_limit", cfg.ReceiveLimit, "aliases", cfg.AliasSQLQuery != "", "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
 	// Ready once the policy port is bound. Redis is not needed for that: a
 	// request without Redis gets the on_redis_error action.
@@ -140,6 +164,9 @@ func run(args []string, out io.Writer) error {
 	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownDrain.D())
 	defer cancel()
 	_ = hs.Shutdown(sctx)
+	if as != nil {
+		_ = as.Shutdown(sctx)
+	}
 	log.Info("policyd: stopped")
 	return err
 }

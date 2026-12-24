@@ -16,3 +16,9 @@ spec:
       port: {{ .Values.metricsPort }}
       targetPort: metrics
       protocol: TCP
+    {{- if include "policyd.adminOn" . }}
+    - name: admin
+      port: {{ .Values.adminPort }}
+      targetPort: admin
+      protocol: TCP
+    {{- end }}

@@ -10,7 +10,7 @@ Status: the sending and the receiving limit. policyd counts the recipients
 each mailbox sends to, and the messages each mailbox receives, in one clock
 hour. The limit of a mailbox comes from the user database: the mailbox
 limit, else the domain limit, else the global `send_limit` or
-`receive_limit`. The admin port comes in the next pull request.
+`receive_limit`. The admin port serves `yarctl policyd`.
 
 ## Postfix configuration
 
@@ -78,6 +78,26 @@ Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org]
 
 [![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
 
+## Admin port
+
+`admin_listen` (default `:12342`) serves `yarctl policyd` over HTTPS:
+
+| Route | Answer |
+|:--|:--|
+| `GET /api/policyd/status?user=A` | both directions of `A` for the current clock hour: the mailbox, domain and global limits, the level that applies, used, left, state, the end of the hour; for receiving also the key `A` counts on after the aliases |
+| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current hour of each direction named, and only that key |
+| `GET /api/policyd/stats` | the counters of this pod since its start |
+
+The port does not start without TLS. It needs `admin_tls_cert`,
+`admin_tls_key`, `admin_tls_ca` and `admin_token`, all together. A client
+needs a certificate from that CA with one role in `admin_tls_roles`
+(`<role>.role.yarilo.internal`), and `Authorization: Bearer` with the token.
+The token is only `${ENV}`. An empty `admin_listen` turns the port off;
+then no other admin key is needed. No log line shows the token or a path.
+The chart makes the token Secret once (`<release>-policyd-api-token`) and
+the certificate from an existing Secret, cert-manager, or the internal CA
+Secret of yarilo (`admin.tls`).
+
 ## Layout
 
 | Path | Content |
@@ -86,6 +106,7 @@ Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org]
 | `app/go/internal/config` | the configuration file and its checks |
 | `app/go/internal/policy` | the policy protocol, with its size limits |
 | `app/go/internal/counter` | the counters in Redis |
+| `app/go/internal/admin` | the admin port: TLS, roles, token, routes |
 | `app/go/internal/limits` | the limits query, the mailbox, domain and global levels, the cache |
 | `app/go/internal/server` | the policy port, the decisions and the metrics |
 | `helm` | the Helm chart |

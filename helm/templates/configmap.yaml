@@ -1,6 +1,15 @@
 {{- $cfg := deepCopy .Values.config }}
 {{- $_ := set $cfg "listen" (printf ":%d" (int .Values.policyPort)) }}
 {{- $_ := set $cfg "metrics_listen" (printf ":%d" (int .Values.metricsPort)) }}
+{{- if include "policyd.adminOn" . }}
+{{- $_ := set $cfg "admin_listen" (printf ":%d" (int .Values.adminPort)) }}
+{{- $_ := set $cfg "admin_token" "${POLICYD_ADMIN_TOKEN}" }}
+{{- $_ := set $cfg "admin_tls_cert" "/etc/policyd-tls/tls.crt" }}
+{{- $_ := set $cfg "admin_tls_key" "/etc/policyd-tls/tls.key" }}
+{{- $_ := set $cfg "admin_tls_ca" "/etc/policyd-tls/ca.crt" }}
+{{- else }}
+{{- $_ := set $cfg "admin_listen" "" }}
+{{- end }}
 {{- if not $cfg.redis_addr }}
 {{- fail "config.redis_addr is required" }}
 {{- end }}

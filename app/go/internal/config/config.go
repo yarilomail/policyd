@@ -44,6 +44,17 @@ type Config struct {
 	MetricsListen            string   `yaml:"metrics_listen"`
 	MetricsReadHeaderTimeout Duration `yaml:"metrics_read_header_timeout"`
 
+	// The admin port: mTLS with a role in AdminTLSRoles and a bearer token.
+	// Empty AdminListen turns it off; set, it needs the token and the three
+	// TLS files, all together.
+	AdminListen            string   `yaml:"admin_listen"`
+	AdminToken             string   `yaml:"admin_token"`
+	AdminTLSCert           string   `yaml:"admin_tls_cert"`
+	AdminTLSKey            string   `yaml:"admin_tls_key"`
+	AdminTLSCA             string   `yaml:"admin_tls_ca"`
+	AdminTLSRoles          []string `yaml:"admin_tls_roles"`
+	AdminReadHeaderTimeout Duration `yaml:"admin_read_header_timeout"`
+
 	// SendLimit is the global sending limit: recipients for each clock hour.
 	// 0 is no limit.
 	SendLimit int64 `yaml:"send_limit"`
@@ -96,6 +107,9 @@ func Defaults() Config {
 		Listen:                   ":12341",
 		MetricsListen:            ":8081",
 		MetricsReadHeaderTimeout: Duration(10 * time.Second),
+		AdminListen:              ":12342",
+		AdminTLSRoles:            []string{"admin", "policyd"},
+		AdminReadHeaderTimeout:   Duration(10 * time.Second),
 		SendLimit:                300,
 		ReceiveLimit:             1000,
 		KeyPrefix:                "yarilo:policyd:",
@@ -140,6 +154,12 @@ func Parse(raw []byte) (Config, error) {
 		return Config{}, err
 	}
 	if c.SentinelPassword, err = expandSecret("sentinel_password", c.SentinelPassword); err != nil {
+		return Config{}, err
+	}
+	if c.AdminToken != "" && !envRef.MatchString(c.AdminToken) {
+		return Config{}, errors.New("config: admin_token must be ${ENV}, the name of an environment variable set from a Secret")
+	}
+	if c.AdminToken, err = expandSecret("admin_token", c.AdminToken); err != nil {
 		return Config{}, err
 	}
 	if c.SQLDSN != "" && !envRef.MatchString(c.SQLDSN) {
@@ -193,6 +213,7 @@ func (c Config) Check() error {
 	if c.Listen != "" && c.Listen == c.MetricsListen {
 		add("listen and metrics_listen must differ, both are %q", c.Listen)
 	}
+	c.checkAdmin(add)
 	if c.MetricsReadHeaderTimeout <= 0 {
 		add("metrics_read_header_timeout must be above 0")
 	}
@@ -293,4 +314,40 @@ func (c Config) Check() error {
 		add("sql_max_conns %d: want 1 to conn_max (%d)", c.SQLMaxConns, c.ConnMax)
 	}
 	return errors.Join(errs...)
+}
+
+// checkAdmin checks the admin keys. No message shows the token or a path.
+func (c Config) checkAdmin(add func(string, ...any)) {
+	set := 0
+	for _, v := range []string{c.AdminToken, c.AdminTLSCert, c.AdminTLSKey, c.AdminTLSCA} {
+		if v != "" {
+			set++
+		}
+	}
+	if set != 0 && set != 4 {
+		add("admin_token, admin_tls_cert, admin_tls_key and admin_tls_ca: set all four or none (admin_token empty: its variable is not set)")
+	}
+	if c.AdminListen == "" {
+		return
+	}
+	if _, _, err := net.SplitHostPort(c.AdminListen); err != nil {
+		add("admin_listen %q: %v", c.AdminListen, err)
+	}
+	if c.AdminListen == c.Listen || c.AdminListen == c.MetricsListen {
+		add("admin_listen must differ from listen and metrics_listen, it is %q", c.AdminListen)
+	}
+	if set != 4 {
+		add("admin_listen %q needs admin_token, admin_tls_cert, admin_tls_key and admin_tls_ca: the admin port does not start without TLS; set admin_listen to \"\" to turn it off", c.AdminListen)
+	}
+	if len(c.AdminTLSRoles) == 0 {
+		add("admin_tls_roles must name at least one role")
+	}
+	for _, r := range c.AdminTLSRoles {
+		if r == "" || strings.ToLower(r) != r || strings.ContainsAny(r, " .") {
+			add("admin_tls_roles: role %q must be one lower-case word", r)
+		}
+	}
+	if c.AdminReadHeaderTimeout <= 0 {
+		add("admin_read_header_timeout must be above 0")
+	}
 }

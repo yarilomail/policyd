@@ -65,7 +65,7 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "policyd.yaml")
 	t.Setenv("POLICYD_E2E_DSN", "file:"+filepath.Join(t.TempDir(), "missing", "users.db")+"?mode=ro")
 	cfg := "listen: " + policyAddr + "\nmetrics_listen: " + metricsAddr +
-		"\nredis_addr: redis://127.0.0.1:1/0\nredis_op_timeout: 200ms\non_redis_error: defer\nshutdown_drain: 1s\n" +
+		"\nadmin_listen: \"\"\nredis_addr: redis://127.0.0.1:1/0\nredis_op_timeout: 200ms\non_redis_error: defer\nshutdown_drain: 1s\n" +
 		"sql_driver: sqlite\nsql_dsn: ${POLICYD_E2E_DSN}\nsql_timeout: 500ms\nlimits_sql_query: SELECT %s AS policyd_enabled\n" +
 		"alias_sql_query: SELECT goto FROM alias WHERE address = %s\n"
 	if err := os.WriteFile(p, []byte(cfg), 0o600); err != nil {
@@ -147,7 +147,7 @@ func TestPortInUseStopsTheStart(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	p := filepath.Join(t.TempDir(), "policyd.yaml")
-	cfg := "listen: " + freePort(t) + "\nmetrics_listen: " + ln.Addr().String() + "\nredis_addr: redis://127.0.0.1:1/0\n"
+	cfg := "listen: " + freePort(t) + "\nmetrics_listen: " + ln.Addr().String() + "\nadmin_listen: \"\"\nredis_addr: redis://127.0.0.1:1/0\n"
 	if err := os.WriteFile(p, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const minimal = "redis_addr: redis://127.0.0.1:6379/0\n"
+const minimal = "redis_addr: redis://127.0.0.1:6379/0\nadmin_listen: \"\"\n"
 
 func TestDefaultsAreTheDecidedValues(t *testing.T) {
 	c, err := Parse([]byte(minimal))
@@ -134,7 +134,7 @@ func TestRedisAddrWithAPasswordIsRefused(t *testing.T) {
 			t.Errorf("%s: error %q must name redis_addr and not the password", addr, err)
 		}
 	}
-	if _, err := Parse([]byte("redis_addr: redis://redis:6379/0\nredis_password: ${POLICYD_TEST_PW}\n")); err != nil && !strings.Contains(err.Error(), "POLICYD_TEST_PW") {
+	if _, err := Parse([]byte("redis_addr: redis://redis:6379/0\nadmin_listen: \"\"\nredis_password: ${POLICYD_TEST_PW}\n")); err != nil && !strings.Contains(err.Error(), "POLICYD_TEST_PW") {
 		t.Errorf("redis_addr without user info: %v", err)
 	}
 }
@@ -205,5 +205,45 @@ func TestReceiveAndAliasKeys(t *testing.T) {
 		if _, err := Parse([]byte(tc.cfg)); err == nil || !strings.Contains(err.Error(), tc.key) {
 			t.Errorf("%s: %v, want an error naming %s", tc.name, err, tc.key)
 		}
+	}
+}
+
+// The admin keys (owner, 2026-12-24): the port does not start without TLS;
+// an empty admin_listen turns it off and needs nothing; the token and the
+// three files come all together or not at all; no message shows a value.
+func TestAdminKeys(t *testing.T) {
+	t.Setenv("POLICYD_TEST_ADMIN_TOKEN", "s3cret-token")
+	full := "redis_addr: redis://127.0.0.1:6379/0\nadmin_token: ${POLICYD_TEST_ADMIN_TOKEN}\n" +
+		"admin_tls_cert: /secret/path/tls.crt\nadmin_tls_key: /secret/path/tls.key\nadmin_tls_ca: /secret/path/ca.crt\n"
+	c, err := Parse([]byte(full))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AdminListen != ":12342" || c.AdminToken != "s3cret-token" || len(c.AdminTLSRoles) != 2 || c.AdminReadHeaderTimeout.D() != 10*time.Second {
+		t.Fatalf("admin = %q %v %v", c.AdminListen, c.AdminTLSRoles, c.AdminReadHeaderTimeout)
+	}
+	for _, tc := range []struct{ name, cfg, want string }{
+		{"default port without TLS", "redis_addr: redis://127.0.0.1:6379/0\n", "does not start without TLS"},
+		{"token in the file", "redis_addr: redis://127.0.0.1:6379/0\nadmin_token: s3cret-token\n", "admin_token must be ${ENV}"},
+		{"token variable not set", strings.Replace(full, "${POLICYD_TEST_ADMIN_TOKEN}", "${POLICYD_NOT_SET_TOKEN}", 1), "set all four or none"},
+		{"no CA", strings.Replace(full, "admin_tls_ca: /secret/path/ca.crt\n", "", 1), "set all four or none"},
+		{"files with the port off", minimal + "admin_tls_cert: /secret/path/tls.crt\n", "set all four or none"},
+		{"no roles", full + "admin_tls_roles: []\n", "admin_tls_roles must name"},
+		{"bad role", full + "admin_tls_roles: [Admin]\n", "admin_tls_roles: role"},
+		{"timeout 0", full + "admin_read_header_timeout: 0s\n", "admin_read_header_timeout"},
+		{"same port", full + "admin_listen: :12341\n", "admin_listen must differ"},
+		{"bad address", full + "admin_listen: nope\n", "admin_listen"},
+	} {
+		_, err := Parse([]byte(tc.cfg))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "/secret/path") {
+			t.Errorf("%s: the message shows a value: %v", tc.name, err)
+		}
+	}
+	if _, err := Parse([]byte(minimal)); err != nil {
+		t.Errorf("admin_listen empty needs nothing: %v", err)
 	}
 }

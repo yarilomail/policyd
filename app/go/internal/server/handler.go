@@ -15,10 +15,12 @@ import (
 	"github.com/yarilomail/policyd/internal/policy"
 )
 
-// Counter is the part of counter.Counter the handler uses.
+// Counter is the part of counter.Counter the handler and the admin port use.
 type Counter interface {
 	Check(ctx context.Context, mailbox string, limit int64) (counter.Result, error)
 	Add(ctx context.Context, mailbox string, delta, limit int64) (counter.Result, error)
+	Peek(ctx context.Context, mailbox string) (counter.Usage, error)
+	Reset(ctx context.Context, mailbox string) (counter.Usage, bool, error)
 }
 
 // Results, the "result" label of yarilo_policyd_requests_total.

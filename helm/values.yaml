@@ -13,6 +13,37 @@ replicaCount: 2
 policyPort: 12341
 # /healthz, /readyz, /metrics; open to every pod, for probes and Prometheus.
 metricsPort: 8081
+# The admin port of yarctl policyd: status, reset, stats over mTLS and a
+# bearer token.
+adminPort: 12342
+
+admin:
+  # Off: admin_listen is empty and the port is closed. On, it needs a
+  # certificate; the port does not start without TLS.
+  enabled: true
+  # Characters of the bearer token the chart makes once in
+  # <release>-policyd-api-token.
+  tokenLength: 48
+  # Clients need a certificate of the same CA with a role in
+  # config.admin_tls_roles (<role>.role.yarilo.internal).
+  tls:
+    # The name yarctl pins (YARILO_ADMIN_TLS_SERVER_NAME): the
+    # internalTLS.serverName of yarilo, <yarilo release>-internal by default.
+    serverName: ""
+    # One of three sources of the certificate:
+    # an existing Secret with tls.crt, tls.key and ca.crt;
+    secretName: ""
+    # cert-manager with the issuer of yarilo;
+    certManager:
+      enabled: false
+      issuerRef:
+        kind: Issuer
+        name: ""
+    # or the chart signs it with the internal CA Secret of yarilo in this
+    # namespace (<yarilo release>-internal-ca).
+    caSecretName: ""
+    # Days a chart-signed certificate is valid.
+    certDays: 3650
 
 # The policyd configuration file. Every key and its default is here; the
 # ports above override listen and metrics_listen.
@@ -42,6 +73,8 @@ config:
   conn_idle_timeout: 330s
   conn_max: 1024
   shutdown_drain: 10s
+  admin_tls_roles: [admin, policyd]
+  admin_read_header_timeout: 10s
   error_log_interval: 60s
   # The user database: mailbox and domain limits. Empty sql_driver: the
   # global limit for every mailbox. The DSN comes from sql.dsnSecret only.
@@ -89,6 +122,8 @@ networkPolicy:
   # e.g. [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: yarilo-relay}},
   #        podSelector: {matchExpressions: [{key: app, operator: In, values: [relay-mta, relay-mx]}]}}]
   policydFrom: []
+  # Who may reach the admin port; empty: nobody (the port stays closed).
+  adminFrom: []
 
 resources: {}
 nodeSelector: {}

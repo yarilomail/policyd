@@ -57,7 +57,7 @@ func (f *fakeCounter) Add(_ context.Context, m string, d, limit int64) (counter.
 
 func testConfig(t *testing.T, extra string) config.Config {
 	t.Helper()
-	c, err := config.Parse([]byte("redis_addr: redis://127.0.0.1:6379/0\n" + extra))
+	c, err := config.Parse([]byte("redis_addr: redis://127.0.0.1:6379/0\nadmin_listen: \"\"\n" + extra))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -897,5 +897,219 @@ func TestRequestTimeout(t *testing.T) {
 		if got := New(testConfig(t, tc.extra), nil, nil, nil).requestTimeout(); got != tc.want {
 			t.Errorf("%q: %v, want %v", tc.extra, got, tc.want)
 		}
+	}
+}
+
+func (f *fakeCounter) Peek(_ context.Context, key string) (counter.Usage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call{"peek", key, 0, 0})
+	return counter.Usage{Key: "k:" + key, Used: f.res.Used, HourEnd: time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)}, f.err
+}
+
+func (f *fakeCounter) Reset(_ context.Context, key string) (counter.Usage, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call{"reset", key, 0, 0})
+	return counter.Usage{Key: "k:" + key}, true, f.err
+}
+
+// status of a user who is a login and a recipient: the send side counts on
+// the login, the receive side on the mailbox its alias resolves to; the
+// three levels, the one that applied, used, left, state and the end of the
+// hour.
+func TestStatusShowsTheKeyAfterTheAlias(t *testing.T) {
+	recv := &fakeCounter{res: counter.Result{Used: 7}}
+	al := &aliasMap{rows: map[string][]string{"info@a.test": {"bob@a.test"}, "bob@a.test": {"bob@a.test"}}}
+	h, _, _ := receiveHandler(t, "send_limit: 300\nreceive_limit: 1000\n", map[string]limits.Row{
+		"info@a.test": {Enabled: setv(1), SendDomain: setv(100)},
+		"bob@a.test":  {Enabled: setv(1), ReceiveMailbox: setv(7), ReceiveDomain: setv(50)},
+	}, al, recv)
+	send := &fakeCounter{res: counter.Result{Used: 40}}
+	h.send = send
+	st, err := h.Status(context.Background(), "Info@A.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.User != "info@a.test" || !st.HourEnd.Equal(time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)) || !st.Hour.Equal(time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("status = %+v", st)
+	}
+	s := st.Send
+	if s.Key != "info@a.test" || s.Mailbox != nil || s.Domain == nil || *s.Domain != 100 || s.Global != 300 || s.Applies != "domain" ||
+		s.Limit != 100 || s.Used != 40 || s.Left == nil || *s.Left != 60 || s.State != "ok" || s.FreeAt != nil {
+		t.Errorf("send = %+v", s)
+	}
+	r := st.Receive
+	if r.Key != "bob@a.test" || r.Mailbox == nil || *r.Mailbox != 7 || r.Domain == nil || *r.Domain != 50 || r.Global != 1000 ||
+		r.Applies != "mailbox" || r.Limit != 7 || r.Used != 7 || *r.Left != 0 || r.State != "limited" || r.FreeAt == nil {
+		t.Errorf("receive = %+v", r)
+	}
+	if len(recv.calls) != 1 || recv.calls[0] != (call{"peek", "bob@a.test", 0, 0}) {
+		t.Errorf("receive counter calls = %+v, want one peek of bob@a.test", recv.calls)
+	}
+	if _, err := h.Status(context.Background(), "a b"); !IsBadRequest(err) {
+		t.Errorf("bad user: %v", err)
+	}
+}
+
+func TestStatusStates(t *testing.T) {
+	al := &aliasMap{rows: map[string][]string{"team@a.test": {"x@a.test", "y@a.test"}, "x@a.test": {"x@a.test"}, "y@a.test": {"y@a.test"}}}
+	h, _, _ := receiveHandler(t, "", map[string]limits.Row{
+		"off@a.test":  {Enabled: setv(0)},
+		"free@a.test": {Enabled: setv(1), SendMailbox: setv(0)},
+	}, al, &fakeCounter{})
+	h.send = &fakeCounter{}
+	if st, _ := h.Status(context.Background(), "off@a.test"); st.Send.State != "exempt" || st.Receive.State != "exempt" {
+		t.Errorf("limits_enabled 0 = %+v", st)
+	}
+	if st, _ := h.Status(context.Background(), "free@a.test"); st.Send.State != "unlimited" || st.Send.Left != nil {
+		t.Errorf("limit 0 = %+v", st.Send)
+	}
+	if st, _ := h.Status(context.Background(), "team@a.test"); st.Receive.Key != "team@a.test" || st.Receive.Applies != "global" {
+		t.Errorf("several mailboxes = %+v", st.Receive)
+	}
+	al.mu.Lock()
+	al.err = errors.New("down")
+	al.mu.Unlock()
+	if st, _ := h.Status(context.Background(), "new@a.test"); st.Receive.State != "unknown" || st.Receive.Error == "" {
+		t.Errorf("unknown alias = %+v", st.Receive)
+	}
+}
+
+// reset deletes only the key of the current hour of the direction asked,
+// on a real Redis: the other direction, the earlier hour and the flag of
+// the first refusal stay.
+func TestResetDeletesOnlyTheCurrentHourOfTheDirection(t *testing.T) {
+	url := os.Getenv("POLICYD_TEST_REDIS")
+	if url == "" {
+		if os.Getenv("POLICYD_REQUIRE_REDIS") == "1" {
+			t.Fatal("POLICYD_TEST_REDIS is not set and POLICYD_REQUIRE_REDIS=1")
+		}
+		t.Skip("POLICYD_TEST_REDIS is not set")
+	}
+	rdb, err := counter.NewClient(counter.ClientOptions{Addr: url, OpTimeout: 5 * time.Second, PoolSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
+	ctx := context.Background()
+	prefix := fmt.Sprintf("test:reset:%d:", time.Now().UnixNano())
+	now := time.Date(2026, 12, 24, 10, 30, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	al := &aliasMap{rows: map[string][]string{"info@a.test": {"bob@a.test"}, "bob@a.test": {"bob@a.test"}}}
+	h, _, _ := receiveHandler(t, "", nil, al, nil)
+	h.send = counter.New(rdb, prefix, "send", 5*time.Second).WithClock(clock)
+	h.receive = counter.New(rdb, prefix, "receive", 5*time.Second).WithClock(clock)
+	keys := map[string]string{
+		"send now":        prefix + "send:info@a.test:2026122410",
+		"send earlier":    prefix + "send:info@a.test:2026122409",
+		"receive now":     prefix + "receive:bob@a.test:2026122410",
+		"receive raw":     prefix + "receive:info@a.test:2026122410",
+		"logged":          prefix + "logged:send:info@a.test:2026122410",
+		"other mailbox":   prefix + "send:carol@a.test:2026122410",
+		"receive earlier": prefix + "receive:bob@a.test:2026122409",
+	}
+	for _, k := range keys {
+		if err := rdb.Set(ctx, k, 5, time.Hour).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() {
+		for _, k := range keys {
+			_ = rdb.Del(ctx, k).Err()
+		}
+	}()
+	exists := func(name string) bool { n, _ := rdb.Exists(ctx, keys[name]).Result(); return n == 1 }
+
+	res, err := h.Reset(ctx, "Info@A.test", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Deleted) != 1 || res.Deleted[0] != (ResetKey{Direction: "send", Key: keys["send now"], Existed: true}) {
+		t.Fatalf("reset send = %+v", res)
+	}
+	for name, want := range map[string]bool{"send now": false, "send earlier": true, "receive now": true, "receive raw": true,
+		"logged": true, "other mailbox": true, "receive earlier": true} {
+		if exists(name) != want {
+			t.Errorf("after reset send: %s exists %v, want %v", name, !want, want)
+		}
+	}
+	res, err = h.Reset(ctx, "info@a.test", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Deleted) != 1 || res.Deleted[0] != (ResetKey{Direction: "receive", Key: keys["receive now"], Existed: true}) {
+		t.Fatalf("reset receive = %+v: want the key of the mailbox after the alias", res)
+	}
+	if exists("receive now") || !exists("receive raw") || !exists("receive earlier") {
+		t.Errorf("after reset receive: now %v raw %v earlier %v", exists("receive now"), exists("receive raw"), exists("receive earlier"))
+	}
+	if res, _ := h.Reset(ctx, "info@a.test", true, true); len(res.Deleted) != 2 || res.Deleted[0].Existed || res.Deleted[1].Existed {
+		t.Errorf("second reset = %+v, want both keys reported absent", res)
+	}
+	if _, err := h.Reset(ctx, "info@a.test", false, false); !IsBadRequest(err) {
+		t.Errorf("reset without a direction: %v", err)
+	}
+	al.mu.Lock()
+	al.err = errors.New("down")
+	al.mu.Unlock()
+	if _, err := h.Reset(ctx, "new@a.test", false, true); err == nil {
+		t.Error("reset receive with an unknown alias answer: no error")
+	}
+}
+
+func TestStatsSeries(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, _, _ := newHandler(t, "", fc)
+	var cs connState
+	_ = h.Handle(context.Background(), sendReq("RCPT"), &cs)
+	st, err := h.Stats(time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := st.Series["requests_total"]
+	if len(rows) != 1 || rows[0].Value != 1 || rows[0].Labels["direction"] != "send" || rows[0].Labels["result"] != "allowed" {
+		t.Fatalf("requests_total = %+v", rows)
+	}
+	if _, ok := st.Series["request_duration_seconds"]; ok {
+		t.Error("the histogram is in the stats")
+	}
+	if _, ok := st.Series["conn_open"]; !ok {
+		t.Error("conn_open is missing")
+	}
+}
+
+// Status and reset when Redis fails, when the database fails and for a
+// user that is not an address.
+func TestStatusAndResetErrors(t *testing.T) {
+	al := &aliasMap{rows: map[string][]string{"l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"}}}
+	recv := &fakeCounter{}
+	h, _, _ := receiveHandler(t, "", nil, al, recv)
+	send := &fakeCounter{err: errors.New("redis down")}
+	h.send = send
+	if _, err := h.Status(context.Background(), "a@b.test"); err == nil {
+		t.Error("status with Redis down: no error")
+	}
+	if _, err := h.Reset(context.Background(), "a@b.test", true, false); err == nil {
+		t.Error("reset send with Redis down: no error")
+	}
+	if _, err := h.Reset(context.Background(), "a b", true, false); !IsBadRequest(err) {
+		t.Errorf("reset of a bad user: %v", err)
+	}
+	h.send = &fakeCounter{}
+	recv.err = errors.New("redis down")
+	if _, err := h.Reset(context.Background(), "a@b.test", false, true); err == nil {
+		t.Error("reset receive with Redis down: no error")
+	}
+	recv.err = nil
+	// A loop: the receive side counts on the alias row and says why.
+	st, err := h.Status(context.Background(), "l1@a.test")
+	if err != nil || st.Receive.Key != "l1@a.test" || !strings.Contains(st.Receive.Error, "alias loop") {
+		t.Errorf("status of a loop = %+v, %v", st.Receive, err)
+	}
+	// A failed limits query is reported in the direction it touched.
+	h2, _, _ := sqlHandler(t, "", fakeSource{err: errors.New("db down")}, &fakeCounter{})
+	if st, err := h2.Status(context.Background(), "a@b.test"); err != nil || st.Send.Error == "" || st.Send.Applies != "global" {
+		t.Errorf("status with the database down = %+v, %v", st.Send, err)
 	}
 }
