@@ -58,11 +58,15 @@ func freePort(t *testing.T) string {
 
 // The whole service: config file, policy port, metrics port, SIGTERM. Redis
 // is not reachable, so the request gets the on_redis_error action.
+// The service is Ready with neither Redis nor the database: a request gets
+// the global limit and the on_redis_error action, and both errors are counted.
 func TestServiceAnswersAndStops(t *testing.T) {
 	policyAddr, metricsAddr := freePort(t), freePort(t)
 	p := filepath.Join(t.TempDir(), "policyd.yaml")
+	t.Setenv("POLICYD_E2E_DSN", "file:"+filepath.Join(t.TempDir(), "missing", "users.db")+"?mode=ro")
 	cfg := "listen: " + policyAddr + "\nmetrics_listen: " + metricsAddr +
-		"\nredis_addr: redis://127.0.0.1:1/0\nredis_op_timeout: 200ms\non_redis_error: defer\nshutdown_drain: 1s\n"
+		"\nredis_addr: redis://127.0.0.1:1/0\nredis_op_timeout: 200ms\non_redis_error: defer\nshutdown_drain: 1s\n" +
+		"sql_driver: sqlite\nsql_dsn: ${POLICYD_E2E_DSN}\nsql_timeout: 500ms\nlimits_sql_query: SELECT %s AS policyd_enabled\n"
 	if err := os.WriteFile(p, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -105,8 +109,11 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(body), `yarilo_policyd_backend_errors_total{backend="redis"} 1`) {
-		t.Fatalf("metrics lack the redis error:\n%s", body)
+	for _, m := range []string{`yarilo_policyd_backend_errors_total{backend="redis"} 1`, `yarilo_policyd_backend_errors_total{backend="sql"} 1`,
+		`yarilo_policyd_sql_cache_total{result="miss"} 1`} {
+		if !strings.Contains(string(body), m) {
+			t.Fatalf("metrics lack %s:\n%s", m, body)
+		}
 	}
 
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {

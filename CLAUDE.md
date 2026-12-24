@@ -7,7 +7,7 @@ Rules for anyone who changes this repository, people and agents alike.
 - Work on a branch from `develop` and open a pull request to `develop`. Do
   not push to `develop` or `main`. The owner merges.
 - `main` gets changes only from `develop`, through a release pull request.
-  The image is built from `main` only.
+  `develop` builds go to GHCR only; Docker Hub gets the images of `main`.
 - One open pull request at a time.
 - Each pull request that changes the image or the chart changes `version`
   and `appVersion` in `helm/Chart.yaml` in the same pull request:

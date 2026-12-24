@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/yarilomail/policyd/internal/limits"
 )
 
 // Duration is a time.Duration written in the file as a Go duration ("2s").
@@ -66,6 +68,15 @@ type Config struct {
 	ConnMax              int      `yaml:"conn_max"`
 	ShutdownDrain        Duration `yaml:"shutdown_drain"`
 	ErrorLogInterval     Duration `yaml:"error_log_interval"`
+
+	// The user database: mailbox and domain limits. Without sql_driver the
+	// global limit applies to every mailbox.
+	SQLDriver      string   `yaml:"sql_driver"`
+	SQLDSN         string   `yaml:"sql_dsn"`
+	LimitsSQLQuery string   `yaml:"limits_sql_query"`
+	SQLTimeout     Duration `yaml:"sql_timeout"`
+	SQLCacheTTL    Duration `yaml:"sql_cache_ttl"`
+	SQLMaxConns    int      `yaml:"sql_max_conns"`
 }
 
 // Defaults are the values the owner decided on 2026-12-24 (docs-internal#560).
@@ -86,6 +97,9 @@ func Defaults() Config {
 		ConnMax:                  1024,
 		ShutdownDrain:            Duration(10 * time.Second),
 		ErrorLogInterval:         Duration(60 * time.Second),
+		SQLTimeout:               Duration(2 * time.Second),
+		SQLCacheTTL:              Duration(60 * time.Second),
+		SQLMaxConns:              10,
 	}
 }
 
@@ -112,6 +126,12 @@ func Parse(raw []byte) (Config, error) {
 		return Config{}, err
 	}
 	if c.SentinelPassword, err = expandSecret("sentinel_password", c.SentinelPassword); err != nil {
+		return Config{}, err
+	}
+	if c.SQLDSN != "" && !envRef.MatchString(c.SQLDSN) {
+		return Config{}, errors.New("config: sql_dsn must be ${ENV}, the name of an environment variable set from a Secret")
+	}
+	if c.SQLDSN, err = expandSecret("sql_dsn", c.SQLDSN); err != nil {
 		return Config{}, err
 	}
 	if err := c.Check(); err != nil {
@@ -212,6 +232,34 @@ func (c Config) Check() error {
 	}
 	if c.ErrorLogInterval <= 0 {
 		add("error_log_interval must be above 0")
+	}
+	switch c.SQLDriver {
+	case "":
+		if c.LimitsSQLQuery != "" {
+			add("limits_sql_query needs sql_driver")
+		}
+	case "mysql", "postgres", "sqlite":
+		if c.SQLDSN == "" {
+			add("sql_driver %s needs sql_dsn (empty, or its variable is not set)", c.SQLDriver)
+		}
+		if c.LimitsSQLQuery == "" {
+			add("sql_driver %s needs limits_sql_query", c.SQLDriver)
+		} else if _, err := limits.ParseQuery(c.SQLDriver, c.LimitsSQLQuery); err != nil {
+			add("limits_sql_query %v", err)
+		}
+	default:
+		add("sql_driver %q: want mysql, postgres or sqlite", c.SQLDriver)
+	}
+	if c.SQLTimeout <= 0 {
+		add("sql_timeout must be above 0")
+	}
+	if c.SQLCacheTTL < 0 {
+		add("sql_cache_ttl must be 0 (no cache) or more")
+	}
+	// A Postfix connection sends one request at a time, so more database
+	// connections than conn_max are never used.
+	if c.SQLMaxConns < 1 || (c.SQLDriver != "" && c.SQLMaxConns > c.ConnMax) {
+		add("sql_max_conns %d: want 1 to conn_max (%d)", c.SQLMaxConns, c.ConnMax)
 	}
 	return errors.Join(errs...)
 }
