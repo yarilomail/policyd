@@ -45,9 +45,9 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             TREE=$(git rev-parse "${GITHUB_SHA}^{tree}")
-            HIT=$(curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
-              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=gated-tree-${TREE}&per_page=20" |
-              jq -r '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || HIT=""
+            # gh reads GH_TOKEN from the environment: the token is in no argument.
+            HIT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=gated-tree-${TREE}&per_page=20" \
+              --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || HIT=""
             if [ -n "${HIT}" ]; then
               echo "code=false" >> "$GITHUB_OUTPUT"
               echo "::notice::tree ${TREE} passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${HIT}; lint and test are skipped"
