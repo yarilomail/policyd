@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts the image the way the chart starts it: the command and the args of
-# the container come from `helm template`, the configuration is a minimal one
-# at the path the args name. The check passes when the process still runs and
+# the container and its configuration file come from one `helm template`
+# call; the file is the policyd.yaml of the rendered ConfigMap, mounted at
+# the path the args name. The check passes when the process still runs and
 # /healthz answers 200.
 #
 # Usage: bash hack/ci/image-start.sh <image> <redis addr>
@@ -14,17 +15,24 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 image=${1:?image}
 redis=${2:?redis addr}
 name=policyd-image-start
-metrics=127.0.0.1:18081
 tries=30
 
 tmp=$(mktemp -d)
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
 trap cleanup EXIT
 
-# The chart's defaults with the two values it cannot render without; the
-# admin port is off, since it needs a certificate of the internal CA.
-helm template t helm/ --show-only templates/deployment.yaml \
-  --set admin.enabled=false --set-string config.redis_addr="$redis" > "$tmp/deploy.yaml"
+# The chart's defaults with the admin port off (it needs a certificate of the
+# internal CA) and the Redis address of the job, which the chart requires.
+# sql_driver stays empty, as in the defaults. No key is written by hand: the
+# container reads the file the chart renders.
+helm template t helm/ --set admin.enabled=false --set config.sql_driver= \
+  --set-string config.redis_addr="$redis" > "$tmp/all.yaml"
+yq 'select(.kind == "Deployment")' "$tmp/all.yaml" > "$tmp/deploy.yaml"
+[ "$(yq 'select(.kind == "ConfigMap") | .metadata.name' "$tmp/all.yaml" | grep -c .)" -eq 1 ] ||
+  { echo "FAIL: the chart renders not exactly one ConfigMap"; exit 1; }
+yq -r 'select(.kind == "ConfigMap") | .data["policyd.yaml"]' "$tmp/all.yaml" > "$tmp/policyd.yaml"
+[ -s "$tmp/policyd.yaml" ] && [ "$(cat "$tmp/policyd.yaml")" != null ] ||
+  { echo "FAIL: the ConfigMap has no policyd.yaml"; exit 1; }
 yq -o=json '.spec.template.spec.containers[0].command // []' "$tmp/deploy.yaml" > "$tmp/command.json"
 yq -o=json '.spec.template.spec.containers[0].args // []' "$tmp/deploy.yaml" > "$tmp/args.json"
 mapfile -t command < <(yq -r '.[]' "$tmp/command.json")
@@ -39,17 +47,13 @@ for i in "${!args[@]}"; do
 done
 [ -n "$cfg" ] || { echo "FAIL: the chart args name no -config file"; exit 1; }
 
-mkdir -p "$tmp/cfg"
-cat > "$tmp/cfg/$(basename "$cfg")" << EOF
-listen: "127.0.0.1:18341"
-metrics_listen: "$metrics"
-admin_listen: ""
-key_prefix: "ci:policyd:"
-redis_addr: "$redis"
-EOF
-chmod -R a+rX "$tmp/cfg"
+# /healthz is on the metrics port of the chart, as the probes use it.
+port=$(yq -r '.metrics_listen' "$tmp/policyd.yaml"); port=${port##*:}
+[ -n "$port" ] || { echo "FAIL: the rendered config has no metrics_listen"; exit 1; }
+metrics=127.0.0.1:$port
+chmod a+r "$tmp/policyd.yaml"
 
-run=(docker run -d --name "$name" --network host -v "$tmp/cfg:$(dirname "$cfg"):ro")
+run=(docker run -d --name "$name" --network host -v "$tmp/policyd.yaml:$cfg:ro")
 if [ "${#command[@]}" -gt 0 ]; then run+=(--entrypoint "${command[0]}"); fi
 run+=("$image")
 if [ "${#command[@]}" -gt 1 ]; then run+=("${command[@]:1}"); fi
