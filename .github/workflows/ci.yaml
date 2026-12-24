@@ -94,6 +94,18 @@ jobs:
     permissions:
       checks: write
       contents: read
+    # The counter tests run on a real Redis; POLICYD_REQUIRE_REDIS makes a
+    # missing one a failure, not a skip.
+    services:
+      redis:
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      POLICYD_TEST_REDIS: redis://127.0.0.1:6379/15
+      POLICYD_REQUIRE_REDIS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -121,6 +133,9 @@ jobs:
           name: Go Tests
           path: /tmp/test-results.xml
           reporter: java-junit
+          # A check run of its own; the default writes the report to the job
+          # summary only.
+          use-actions-summary: "false"
 
   record:
     name: Record the checked tree

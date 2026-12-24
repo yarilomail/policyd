@@ -7,14 +7,57 @@ image:
 
 imagePullSecrets: []
 
-replicaCount: 1
+replicaCount: 2
 
 # Policy port; Postfix lists it in check_policy_service.
 policyPort: 12341
-# Admin port for yarctl policyd.
-adminPort: 12342
-# /healthz, /readyz, /metrics.
+# /healthz, /readyz, /metrics; open to every pod, for probes and Prometheus.
 metricsPort: 8081
+
+# The policyd configuration file. Every key and its default is here; the
+# ports above override listen and metrics_listen.
+config:
+  metrics_read_header_timeout: 10s
+  # Recipients each mailbox sends to in one clock hour; 0 is no limit.
+  send_limit: 300
+  key_prefix: "yarilo:policyd:"
+  redis_addr: ""                 # redis://host:port/db; required; no user or password here (redis_password)
+  sentinel_addrs: []
+  sentinel_master: ""
+  sentinel_user: ""
+  redis_op_timeout: 2s
+  # When Redis does not answer: dunno lets the mail through, defer refuses
+  # it for now with defer_action.
+  on_redis_error: dunno
+  defer_action: "451 4.3.0 Rate limit service unavailable"
+  send_refused_action: "450 4.7.1 Sending limit reached, try again later"
+  request_max_bytes: 65536
+  request_max_attributes: 100
+  # Above the Postfix smtpd_policy_service_max_idle (300s), so Postfix
+  # closes an idle connection first.
+  conn_idle_timeout: 330s
+  conn_max: 1024
+  shutdown_drain: 10s
+  error_log_interval: 60s
+
+# Passwords come from Secrets only; the chart passes them as environment
+# variables and the configuration names the variables.
+redis:
+  passwordSecret:
+    name: ""
+    key: password
+  sentinelPasswordSecret:
+    name: ""
+    key: password
+
+# Who may reach the policy port. Needs a CNI that enforces NetworkPolicy.
+# The policy protocol has no authentication, so with the policy on,
+# policydFrom must name the relay pods; an empty list fails the render.
+networkPolicy:
+  enabled: false
+  # e.g. [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: yarilo-relay}},
+  #        podSelector: {matchExpressions: [{key: app, operator: In, values: [relay-mta, relay-mx]}]}}]
+  policydFrom: []
 
 resources: {}
 nodeSelector: {}

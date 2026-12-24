@@ -48,6 +48,15 @@ the configuration loads. New keys are the owner's decision: propose the key
 and its default before you write the code. A pull request that adds such a
 constant is rejected.
 
+## Redis is only a store
+
+Redis keeps the counters and nothing else happens there. policyd takes the
+hour from its own clock, names the keys, compares with the limit and sets
+the lifetime. No Lua scripts, no Redis functions, no `MULTI` with
+conditions, no comparison on the Redis side: plain commands only (`GET`,
+`SET` with `NX` and a lifetime, `INCRBY`, `DECRBY`, `DEL`), sent one by one
+or in a plain pipeline.
+
 ## Documentation
 
 New documentation text is written in ASD-STE100 (Simplified Technical
