@@ -93,20 +93,41 @@ func NewAliases(src AliasSource, maxHops int, ttl time.Duration, onError func(er
 	return &Aliases{src: src, maxHops: maxHops, c: newCache[[]string](ttl), onError: onError}
 }
 
-// Resolve returns where rcpt counts. An error (a loop, too many hops, or a
-// query without an earlier answer) gives Key rcpt.
+// ErrAliasUnknown: the alias answer of an address on the chain is not
+// known (its query failed and there is no earlier answer). The recipient is
+// not counted.
+var ErrAliasUnknown = errors.New("alias answer not known")
+
+// Resolve returns where rcpt counts. The key always comes from the alias
+// table, never from the text of the recipient alone: when rcpt resolves
+// through the @domain row (a catch-all), the key of a recipient that goes to
+// several mailboxes, and of a loop or too many hops, is that @domain row.
+//
+// An error wraps ErrAliasLoop or ErrAliasHops (Target.Key is where the
+// recipient counts, with the global limit) or ErrAliasUnknown (no count).
 func (a *Aliases) Resolve(ctx context.Context, rcpt string) (Target, error) {
 	if a.src == nil {
 		return Target{Key: rcpt}, nil
 	}
+	targets, viaDomain, err := a.targets(ctx, rcpt)
+	if err != nil {
+		return Target{}, err
+	}
+	key := rcpt
+	if viaDomain {
+		key = domainRow(rcpt)
+	}
 	var found []string
-	if err := a.walk(ctx, rcpt, nil, &found); err != nil {
-		return Target{Key: rcpt}, err
+	if err := a.expand(ctx, rcpt, targets, nil, &found); err != nil {
+		if errors.Is(err, ErrAliasUnknown) {
+			return Target{}, err
+		}
+		return Target{Key: key}, err
 	}
 	if len(found) == 1 {
 		return Target{Key: found[0]}, nil
 	}
-	return Target{Key: rcpt, Several: true}, nil
+	return Target{Key: key, Several: true}, nil
 }
 
 // walk adds to found the mailboxes addr goes to. path is the chain of
@@ -115,10 +136,15 @@ func (a *Aliases) walk(ctx context.Context, addr string, path []string, found *[
 	if slices.Contains(path, addr) {
 		return fmt.Errorf("%w: %s", ErrAliasLoop, strings.Join(append(path, addr), " > "))
 	}
-	targets, err := a.targets(ctx, addr)
+	targets, _, err := a.targets(ctx, addr)
 	if err != nil {
 		return err
 	}
+	return a.expand(ctx, addr, targets, path, found)
+}
+
+// expand follows the answer targets of addr.
+func (a *Aliases) expand(ctx context.Context, addr string, targets, path []string, found *[]string) error {
 	// No row, or a row to itself: addr is a mailbox.
 	if len(targets) == 0 || (len(targets) == 1 && targets[0] == addr) {
 		if !slices.Contains(*found, addr) {
@@ -144,24 +170,25 @@ func (a *Aliases) walk(ctx context.Context, addr string, path []string, found *[
 	return nil
 }
 
-// targets returns the alias answer of addr from the cache or the database.
-func (a *Aliases) targets(ctx context.Context, addr string) ([]string, error) {
+// targets returns the alias answer of addr from the cache or the database,
+// and whether that answer is the answer of the @domain row of addr.
+func (a *Aliases) targets(ctx context.Context, addr string) ([]string, bool, error) {
 	p := policy[[]string]{
 		// An alias row is a row of the table: a finite set, kept as the
 		// limits of the senders are. No row: not pinned.
 		pin: func(v []string) bool { return len(v) > 0 },
 	}
-	if dom := domainRow(addr); dom != "" {
-		p.keep = func(v []string) bool {
-			// A row to itself is a mailbox row of its own.
-			if len(v) == 1 && v[0] == addr {
-				return true
-			}
-			// The answer of the @domain row takes no entry of its own.
-			d, ok := a.get(ctx, dom, func([]string) bool { return true })
-			return !ok || !slices.Equal(d, v)
+	dom := domainRow(addr)
+	isDomain := func(v []string) bool {
+		// A row to itself is a mailbox row of its own.
+		if dom == "" || (len(v) == 1 && v[0] == addr) {
+			return false
 		}
+		d, ok := a.get(ctx, dom, func([]string) bool { return true })
+		return ok && slices.Equal(d, v)
 	}
+	// The answer of the @domain row takes no entry of its own.
+	p.keep = func(v []string) bool { return !isDomain(v) }
 	e, err, cached := a.c.get(ctx, addr, func(ctx context.Context) ([]string, error) { return a.src.Targets(ctx, addr) }, p)
 	if err != nil && !cached {
 		a.onError(err)
@@ -170,9 +197,10 @@ func (a *Aliases) targets(ctx context.Context, addr string) ([]string, error) {
 		if err == nil {
 			err = e.err
 		}
-		return nil, fmt.Errorf("alias_sql_query: %w", err)
+		return nil, false, fmt.Errorf("%w: alias_sql_query: %w", ErrAliasUnknown, err)
 	}
-	return e.v, nil
+	// The @domain row is in the cache, so this costs no query.
+	return e.v, isDomain(e.v), nil
 }
 
 // get is the good answer of key, if there is one.

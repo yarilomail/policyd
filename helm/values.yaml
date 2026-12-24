@@ -56,8 +56,10 @@ config:
   # Database connections of one pod; 1 to conn_max.
   sql_max_conns: 10
   # The alias query of the relay that accepts the mail (one column of
-  # addresses separated by commas); empty: a recipient counts on its own
-  # address. Needs sql_driver.
+  # addresses separated by commas). Needs sql_driver. Empty: the counter key
+  # is the recipient address as sent, so each invented address in a domain
+  # with a catch-all row makes its own counter; an installation with a
+  # catch-all row must set this query.
   alias_sql_query: ""
   alias_max_hops: 5
   # The recipient_delimiter of that relay; empty or one character.

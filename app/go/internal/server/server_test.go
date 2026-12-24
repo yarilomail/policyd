@@ -730,31 +730,92 @@ func TestReceiveSeveralMailboxesAndOutsideTheLimits(t *testing.T) {
 	}
 }
 
-// A loop in the alias table and a failed alias query give the global limit
-// on the address of the recipient; the failed query is a sql backend error,
-// logged once in error_log_interval; the loop is a warning.
+// A loop in the alias table gives the global limit on the alias row, with a
+// warning. A failed alias query without an earlier answer: the recipient is
+// not counted (DUNNO), the query is a sql backend error, logged once in
+// error_log_interval.
 func TestReceiveAliasLoopAndFailure(t *testing.T) {
 	fc := &fakeCounter{res: counter.Result{Allowed: true}}
 	al := &aliasMap{rows: map[string][]string{"l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"}}}
 	h, m, lb := receiveHandler(t, "receive_limit: 50\nsql_cache_ttl: 0s\n", nil, al, fc)
 	var cs connState
 	_ = h.Handle(context.Background(), rcptReq("l1@a.test"), &cs)
-	if fc.calls[0] != (call{"add", "l1@a.test", 1, 50}) || lb.count("level=WARN msg=\"policyd: the alias table does not resolve") != 1 {
+	if len(fc.calls) != 1 || fc.calls[0] != (call{"add", "l1@a.test", 1, 50}) || lb.count("level=WARN msg=\"policyd: the alias table does not resolve") != 1 {
 		t.Fatalf("loop: calls %+v, log:\n%s", fc.calls, lb.String())
 	}
 	al.mu.Lock()
 	al.err = errors.New("connection refused")
 	al.mu.Unlock()
-	_ = h.Handle(context.Background(), rcptReq("u@a.test"), &cs)
-	_ = h.Handle(context.Background(), rcptReq("v@a.test"), &cs)
-	if fc.calls[1] != (call{"add", "u@a.test", 1, 50}) || fc.calls[2] != (call{"add", "v@a.test", 1, 50}) {
-		t.Fatalf("failure: calls %+v, want the raw addresses with the global limit", fc.calls)
+	for _, r := range []string{"u@a.test", "v@a.test"} {
+		if a := h.Handle(context.Background(), rcptReq(r), &cs); a != "DUNNO" {
+			t.Fatalf("%s during the failure = %q", r, a)
+		}
 	}
-	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v < 2 {
+	if len(fc.calls) != 1 {
+		t.Fatalf("failure: calls %+v, want no count", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v != 2 {
 		t.Fatalf("sql backend errors = %v, want one for each failed query", v)
+	}
+	if v := testutil.ToFloat64(m.Requests.WithLabelValues("receive", "RCPT", "error")); v != 2 {
+		t.Fatalf("receive errors = %v", v)
 	}
 	if n := lb.count("level=ERROR msg=\"policyd: alias_sql_query failed"); n != 1 {
 		t.Fatalf("%d ERROR lines, want 1:\n%s", n, lb.String())
+	}
+}
+
+// A sender can invent any address in a catch-all domain. 10 000 of them
+// leave a bounded number of counter keys in a real Redis: with the alias
+// query failing (none), with a catch-all to several mailboxes (one, the
+// @domain row) and with a loop behind the catch-all (one).
+func TestInventedAddressesLeaveBoundedRedisKeys(t *testing.T) {
+	url := os.Getenv("POLICYD_TEST_REDIS")
+	if url == "" {
+		if os.Getenv("POLICYD_REQUIRE_REDIS") == "1" {
+			t.Fatal("POLICYD_TEST_REDIS is not set and POLICYD_REQUIRE_REDIS=1")
+		}
+		t.Skip("POLICYD_TEST_REDIS is not set")
+	}
+	rdb, err := counter.NewClient(counter.ClientOptions{Addr: url, OpTimeout: 5 * time.Second, PoolSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
+	for _, tc := range []struct {
+		name  string
+		rows  map[string][]string
+		fail  bool
+		keys  int
+		which string
+	}{
+		{"query failing", map[string][]string{"@c.test": {"catchall@c.test"}}, true, 0, ""},
+		{"catch-all to several", map[string][]string{"@c.test": {"x@a.test", "y@a.test"}, "x@a.test": {"x@a.test"}, "y@a.test": {"y@a.test"}}, false, 1, "@c.test"},
+		{"loop behind the catch-all", map[string][]string{"@c.test": {"l1@a.test"}, "l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"}}, false, 1, "@c.test"},
+	} {
+		prefix := fmt.Sprintf("test:%s:%d:", strings.ReplaceAll(tc.name, " ", "-"), time.Now().UnixNano())
+		al := &aliasMap{rows: tc.rows}
+		if tc.fail {
+			al.err = errors.New("connection refused")
+		}
+		h, _, _ := receiveHandler(t, "receive_limit: 100000\n", nil, al, nil)
+		h.receive = counter.New(rdb, prefix, "receive", 5*time.Second)
+		var cs connState
+		for i := 0; i < 10000; i++ {
+			_ = h.Handle(context.Background(), rcptReq(fmt.Sprintf("x%d@c.test", i)), &cs)
+		}
+		keys, err := rdb.Keys(context.Background(), prefix+"*").Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) != tc.keys {
+			t.Errorf("%s: %d keys under the prefix, want %d", tc.name, len(keys), tc.keys)
+			continue
+		}
+		if tc.which != "" && !strings.Contains(keys[0], ":"+tc.which+":") {
+			t.Errorf("%s: key %s, want the %s row", tc.name, keys[0], tc.which)
+		}
+		_ = rdb.Del(context.Background(), keys...).Err()
 	}
 }
 

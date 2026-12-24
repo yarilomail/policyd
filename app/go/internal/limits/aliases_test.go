@@ -91,9 +91,9 @@ func TestAliasesOnEachDatabase(t *testing.T) {
 	}
 }
 
-// A failed alias query: the address without an earlier answer counts on
-// itself (the global limit then applies), the failure is reported once,
-// and an earlier answer stays in use.
+// A failed alias query: the address without an earlier answer is not
+// known (it is not counted), the failure is reported once, and an earlier
+// answer stays in use.
 func TestAliasQueryFailure(t *testing.T) {
 	src := &fakeAliases{rows: map[string][]string{"al@d": {"mb@d"}, "mb@d": {"mb@d"}}}
 	var errs []error
@@ -109,8 +109,8 @@ func TestAliasQueryFailure(t *testing.T) {
 		t.Fatalf("known alias during the failure = %+v, %v: want the earlier answer", got, err)
 	}
 	got, err := a.Resolve(context.Background(), "new@d")
-	if err == nil || got.Key != "new@d" || got.Several {
-		t.Fatalf("new address during the failure = %+v, %v: want an error and the address itself", got, err)
+	if !errors.Is(err, ErrAliasUnknown) || got.Key != "" {
+		t.Fatalf("new address during the failure = %+v, %v: want ErrAliasUnknown and no key", got, err)
 	}
 	n := len(errs)
 	if n == 0 {
@@ -282,4 +282,24 @@ func (d *domainFails) Targets(ctx context.Context, addr string) ([]string, error
 		return nil, errors.New("down")
 	}
 	return d.fakeAliases.Targets(ctx, addr)
+}
+
+// Behind a catch-all row the key is the @domain row, never the invented
+// address: for several mailboxes and for a loop.
+func TestCatchAllKeyIsTheDomainRow(t *testing.T) {
+	src := &fakeAliases{rows: map[string][]string{
+		"@many.test": {"x@a.test", "y@a.test"}, "x@a.test": {"x@a.test"}, "y@a.test": {"y@a.test"},
+		"@loop.test": {"l1@a.test"}, "l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"},
+		"own@many.test": {"x@a.test", "y@a.test", "z@a.test"}, "z@a.test": {"z@a.test"},
+	}}
+	a := NewAliases(src, 5, time.Minute, func(error) {})
+	if got, err := a.Resolve(context.Background(), "invented@many.test"); err != nil || !got.Several || got.Key != "@many.test" {
+		t.Errorf("catch-all to several = %+v, %v; want key @many.test", got, err)
+	}
+	if got, err := a.Resolve(context.Background(), "own@many.test"); err != nil || !got.Several || got.Key != "own@many.test" {
+		t.Errorf("own row to several = %+v, %v; want its own key", got, err)
+	}
+	if got, err := a.Resolve(context.Background(), "invented@loop.test"); !errors.Is(err, ErrAliasLoop) || got.Key != "@loop.test" {
+		t.Errorf("loop behind the catch-all = %+v, %v; want key @loop.test", got, err)
+	}
 }

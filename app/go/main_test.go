@@ -106,8 +106,9 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	}
 	_, _ = br.ReadString('\n')
 	_, _ = io.WriteString(c, "request=smtpd_access_policy\npolicy_context=receive\nprotocol_state=RCPT\nrecipient=x@b.cd\n\n")
-	if line, err := br.ReadString('\n'); err != nil || line != "action=451 4.3.0 Rate limit service unavailable\n" {
-		t.Fatalf("receive reply = %q, %v; want the defer_action", line, err)
+	// The alias answer is not known: the recipient is not counted.
+	if line, err := br.ReadString('\n'); err != nil || line != "action=DUNNO\n" {
+		t.Fatalf("receive reply = %q, %v; want DUNNO", line, err)
 	}
 
 	resp, err := http.Get("http://" + metricsAddr + "/metrics")
@@ -116,7 +117,7 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	for _, m := range []string{`yarilo_policyd_backend_errors_total{backend="redis"} 2`, `yarilo_policyd_backend_errors_total{backend="sql"} 2`,
+	for _, m := range []string{`yarilo_policyd_backend_errors_total{backend="redis"} 1`, `yarilo_policyd_backend_errors_total{backend="sql"} 2`,
 		`yarilo_policyd_sql_cache_total{result="miss"} 1`} {
 		if !strings.Contains(string(body), m) {
 			t.Fatalf("metrics lack %s:\n%s", m, body)

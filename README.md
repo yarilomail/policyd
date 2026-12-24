@@ -39,9 +39,21 @@ On the receiving relay policyd counts each recipient at RCPT on the mailbox
 it goes to, and refuses that recipient with `receive_refused_action` when
 the mailbox is over its limit. With `alias_sql_query` (the alias query of
 that relay) policyd follows the aliases: the row of the address, else the
-`@domain` row. An alias to several mailboxes counts on its own address with
-the global limit. A loop, more than `alias_max_hops` rows or a failed query
-gives the global limit on the address of the recipient.
+`@domain` row. The counter key comes from the alias table, never from the
+address the sender wrote alone:
+
+- An alias to several mailboxes counts on its own row with the global
+  limit. Behind a catch-all row that is the `@domain` row.
+- A loop or more than `alias_max_hops` rows counts on the same row with the
+  global limit, and policyd logs a warning.
+- When the alias answer is not known (the query failed and there is no
+  earlier answer), policyd does not count the recipient and answers
+  `DUNNO`. The failure is counted and logged.
+
+Without `alias_sql_query` the counter key is the recipient address as the
+sender wrote it. In a domain with a catch-all row every invented address is
+a valid recipient, so each one makes its own counter. An installation with
+a catch-all row must set `alias_sql_query`.
 
 ## Configuration
 

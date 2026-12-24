@@ -83,7 +83,8 @@ type Config struct {
 	SQLMaxConns    int      `yaml:"sql_max_conns"`
 
 	// Aliases of the recipients, with the query of the relay that accepts
-	// the mail.
+	// the mail. Without it the counter key is the recipient address as
+	// sent; an installation with a catch-all row must set it.
 	AliasSQLQuery      string `yaml:"alias_sql_query"`
 	AliasMaxHops       int    `yaml:"alias_max_hops"`
 	RecipientDelimiter string `yaml:"recipient_delimiter"`

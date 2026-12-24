@@ -212,14 +212,18 @@ func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string
 	}
 	var d limits.Decision
 	switch {
+	case errors.Is(aerr, limits.ErrAliasUnknown):
+		// The counter key must come from the alias table; without its
+		// answer the recipient is not counted, as when Redis fails. The
+		// failed query is counted and logged where it ran.
+		h.log.Debug("policyd: alias answer not known; the recipient is not counted", "err", aerr, "recipient", rcpt, "instance", req["instance"])
+		return dunno, resultError
 	case aerr != nil:
-		// A failed query is counted where it ran; a loop or too many hops is
-		// an error of the alias table.
-		if errors.Is(aerr, limits.ErrAliasLoop) || errors.Is(aerr, limits.ErrAliasHops) {
-			if h.errLog.allow("alias") {
-				h.log.Warn("policyd: the alias table does not resolve; the global limit applies on the address", "err", aerr,
-					"recipient", rcpt, "instance", req["instance"])
-			}
+		// A loop or too many hops: an error of the alias table. t.Key is the
+		// alias row it starts from.
+		if h.errLog.allow("alias") {
+			h.log.Warn("policyd: the alias table does not resolve; the global limit applies", "err", aerr,
+				"recipient", rcpt, "key", t.Key, "instance", req["instance"])
 		}
 		d = limits.Decision{Enabled: true, Limit: h.cfg.ReceiveLimit, Level: limits.LevelGlobal}
 	case t.Several:
