@@ -589,3 +589,43 @@ func TestBusyDatabasePoolGivesTheGlobalLimitWithinTheTimeout(t *testing.T) {
 		t.Fatalf("with a free connection the limit is %d, want the mailbox limit 50", fc.calls[1].limit)
 	}
 }
+
+// flakySource answers row until fail is set.
+type flakySource struct {
+	mu   sync.Mutex
+	row  limits.Row
+	fail bool
+}
+
+func (f *flakySource) Lookup(context.Context, string) (limits.Row, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail {
+		return limits.Row{}, errors.New("connection refused")
+	}
+	return f.row, nil
+}
+
+// A failed refresh keeps the mailbox limit; the failure is counted and
+// logged.
+func TestFailedRefreshKeepsTheMailboxLimitAndCountsTheError(t *testing.T) {
+	src := &flakySource{row: limits.Row{Enabled: setv(1), SendMailbox: setv(10)}}
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	h, m, lb := sqlHandler(t, "sql_cache_ttl: 1ms\n", src, fc)
+	var cs connState
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	time.Sleep(5 * time.Millisecond)
+	src.mu.Lock()
+	src.fail = true
+	src.mu.Unlock()
+	_ = h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs)
+	if len(fc.calls) != 2 || fc.calls[1].limit != 10 {
+		t.Fatalf("calls = %+v, want the mailbox limit 10 after the failed refresh", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v != 1 {
+		t.Fatalf("sql backend errors = %v, want 1", v)
+	}
+	if lb.count("level=ERROR msg=\"policyd: limits_sql_query failed") != 1 {
+		t.Fatalf("want one ERROR line:\n%s", lb.String())
+	}
+}
