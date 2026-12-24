@@ -1,0 +1,90 @@
+## policyd on the stand: release policyd in the namespace yarilo-relay,
+## next to relay-mta and relay-mx. The tag is always a fixed X.Y.Z-dev.N of
+## GHCR, given on the command line; this file names no tag.
+##
+##   helm upgrade --install policyd helm/ -n yarilo-relay \
+##     -f helm_values/values-sandbox.yaml --set image.tag=<X.Y.Z-dev.N>
+##
+## The report prints the tag that runs:
+##   kubectl -n yarilo-relay get deploy policyd -o jsonpath='{.spec.template.spec.containers[0].image}'
+##
+## Made outside git by hack/stand/secrets.sh, in yarilo-relay; no value is in
+## this file.
+## Secret                           key       holds
+##   policyd-redis-password           password  the password of the Redis of the stand
+##   policyd-redis-sentinel-password  password  the password of the Sentinel user sentinel
+##   policyd-sql                      dsn       the DSN of the read-only database user policyd:
+##                                              policyd:<password>@tcp(mysql.db.svc.cluster.local:3306)/yarilo
+
+image:
+  # The develop images of GHCR; the tag comes from --set image.tag.
+  repository: ghcr.io/yarilomail/policyd
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+config:
+  send_limit: 300
+  receive_limit: 1000
+  # The installation boundary first: the stand shares Valkey with yarilo-sb.
+  key_prefix: "yarilo-sb:policyd:"
+  # The host is not dialled with sentinel_addrs set; the db and the password
+  # still count.
+  redis_addr: "redis://valkey.redis.svc.cluster.local:6379/0"
+  sentinel_addrs: [valkey-sentinel.redis.svc.cluster.local:26379]
+  sentinel_master: mymaster
+  sentinel_user: sentinel
+  on_redis_error: dunno
+  sql_driver: mysql
+  limits_sql_query: >-
+    SELECT (SELECT limits_enabled FROM mailbox WHERE username = %s) AS policyd_enabled,
+    (SELECT send_limit FROM policyd_limits WHERE name = %s) AS policyd_send_mailbox,
+    (SELECT receive_limit FROM policyd_limits WHERE name = %s) AS policyd_receive_mailbox,
+    (SELECT send_limit FROM policyd_limits WHERE name = CONCAT('@', %d)) AS policyd_send_domain,
+    (SELECT receive_limit FROM policyd_limits WHERE name = CONCAT('@', %d)) AS policyd_receive_domain
+  # The alias query of relay-mx, from yarilomail/yarilo-postfix
+  # docker/postfix/scripts/common.sh (9093c51), with the same order: the row
+  # of the address, else the @domain row. policyd binds %s and %d as
+  # parameters, so the quotes around them go.
+  alias_sql_query: >-
+    SELECT goto FROM alias WHERE address = %s AND active = 1
+    UNION ALL SELECT goto FROM alias WHERE address = CONCAT('@', %d) AND active = 1
+    AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = 1)
+  # relay-mx sets no recipient_delimiter (the same repository).
+  recipient_delimiter: ""
+
+redis:
+  passwordSecret:
+    name: policyd-redis-password
+    key: password
+  sentinelPasswordSecret:
+    name: policyd-redis-sentinel-password
+    key: password
+
+sql:
+  dsnSecret:
+    name: policyd-sql
+    key: dsn
+
+admin:
+  enabled: true
+  tls:
+    # internalTLS.serverName of yarilo on the stand is empty: <release>-internal.
+    serverName: yarilo-internal
+    caSecretName: yarilo-internal-ca
+
+networkPolicy:
+  enabled: true
+  # The policy protocol has no authentication: relay-mta and relay-mx only.
+  policydFrom:
+    - podSelector:
+        matchExpressions:
+          - key: app
+            operator: In
+            values: [relay-mta, relay-mx]
+  # yarctl from the admin console of yarilo-sb; yarctl in the policyd pod
+  # dials 127.0.0.1.
+  adminFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: yarilo-sb
