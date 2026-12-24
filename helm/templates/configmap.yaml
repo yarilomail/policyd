@@ -1,0 +1,21 @@
+{{- $cfg := deepCopy .Values.config }}
+{{- $_ := set $cfg "listen" (printf ":%d" (int .Values.policyPort)) }}
+{{- $_ := set $cfg "metrics_listen" (printf ":%d" (int .Values.metricsPort)) }}
+{{- if not $cfg.redis_addr }}
+{{- fail "config.redis_addr is required" }}
+{{- end }}
+{{- if .Values.redis.passwordSecret.name }}
+{{- $_ := set $cfg "redis_password" "${POLICYD_REDIS_PASSWORD}" }}
+{{- end }}
+{{- if .Values.redis.sentinelPasswordSecret.name }}
+{{- $_ := set $cfg "sentinel_password" "${POLICYD_SENTINEL_PASSWORD}" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+data:
+  policyd.yaml: |
+    {{- toYaml $cfg | nindent 4 }}

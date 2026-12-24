@@ -94,6 +94,18 @@ jobs:
     permissions:
       checks: write
       contents: read
+    # The counter tests run on a real Redis; POLICYD_REQUIRE_REDIS makes a
+    # missing one a failure, not a skip.
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      POLICYD_TEST_REDIS: redis://127.0.0.1:6379/15
+      POLICYD_REQUIRE_REDIS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -111,7 +123,8 @@ jobs:
         working-directory: app/go
         run: |
           set -o pipefail
-          go test -v ./... 2>&1 | go-junit-report -set-exit-code > /tmp/test-results.xml
+          go test -v -race -coverprofile=/tmp/cover.out ./... 2>&1 | go-junit-report -set-exit-code > /tmp/test-results.xml
+          go tool cover -func=/tmp/cover.out | tail -1
 
       - name: Publish test results
         uses: dorny/test-reporter@v3

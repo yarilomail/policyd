@@ -5,11 +5,11 @@ FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f36
 ENV GOTOOLCHAIN=local
 WORKDIR /build
 
-# go.sum appears with the first dependency.
-COPY go.* ./
+COPY go.mod go.sum ./
 RUN go mod download
 
-COPY *.go ./
+# Tests stay out (.dockerignore).
+COPY . .
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -ldflags="-s -w -X main.version=${VERSION}" -trimpath -o yarilo-policyd .
@@ -24,6 +24,6 @@ WORKDIR /app
 COPY --from=builder /build/yarilo-policyd .
 
 USER 65534:65534
-EXPOSE 12341/tcp 12342/tcp 8081/tcp
+EXPOSE 12341/tcp 8081/tcp
 
 CMD ["/app/yarilo-policyd"]

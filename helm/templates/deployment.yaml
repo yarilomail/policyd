@@ -13,6 +13,8 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
@@ -37,16 +39,47 @@ spec:
             - name: policy
               containerPort: {{ .Values.policyPort }}
               protocol: TCP
-            - name: admin
-              containerPort: {{ .Values.adminPort }}
-              protocol: TCP
             - name: metrics
               containerPort: {{ .Values.metricsPort }}
               protocol: TCP
+          args: ["-config", "/etc/policyd/policyd.yaml"]
+          {{- if or .Values.redis.passwordSecret.name .Values.redis.sentinelPasswordSecret.name }}
+          env:
+            {{- with .Values.redis.passwordSecret }}{{ if .name }}
+            - name: POLICYD_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}{{ end }}
+            {{- with .Values.redis.sentinelPasswordSecret }}{{ if .name }}
+            - name: POLICYD_SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}{{ end }}
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          volumeMounts:
+            - name: config
+              mountPath: /etc/policyd
+              readOnly: true
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

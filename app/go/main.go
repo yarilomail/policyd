@@ -1,25 +1,119 @@
 // yarilo-policyd is a Postfix policy service that limits the mail a mailbox
-// sends and receives in one clock hour. This is the skeleton: it prints its
-// version and exits.
+// sends and receives in one clock hour.
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/yarilomail/policyd/internal/config"
+	"github.com/yarilomail/policyd/internal/counter"
+	"github.com/yarilomail/policyd/internal/server"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
-	if err := run(os.Stdout); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "yarilo-policyd:", err)
 		os.Exit(1)
 	}
 }
 
-func run(w io.Writer) error {
-	_, err := fmt.Fprintf(w, "yarilo-policyd %s\n", version)
+func run(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("yarilo-policyd", flag.ContinueOnError)
+	fs.SetOutput(out)
+	path := fs.String("config", envOr("POLICYD_CONFIG", "/etc/policyd/policyd.yaml"), "configuration file")
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintf(out, "yarilo-policyd %s\n", version)
+		return err
+	}
+
+	log := slog.New(slog.NewJSONHandler(out, nil))
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+
+	rdb, err := counter.NewClient(counter.ClientOptions{
+		Addr: cfg.RedisAddr, Password: cfg.RedisPassword,
+		SentinelAddrs: cfg.SentinelAddrs, SentinelMaster: cfg.SentinelMaster,
+		SentinelUser: cfg.SentinelUser, SentinelPassword: cfg.SentinelPassword,
+		OpTimeout: cfg.RedisOpTimeout.D(),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+
+	m := server.NewMetrics()
+	h := server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()), m, log)
+	srv := server.New(cfg, h, m, log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var ready atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if ready.Load() {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	mux.Handle("/metrics", promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{}))
+	hs := &http.Server{Addr: cfg.MetricsListen, Handler: mux, ReadHeaderTimeout: cfg.MetricsReadHeaderTimeout.D()}
+	mln, err := net.Listen("tcp", cfg.MetricsListen)
+	if err != nil {
+		return fmt.Errorf("metrics_listen: %w", err)
+	}
+	go func() {
+		if err := hs.Serve(mln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("policyd: metrics server stopped", "err", err)
+		}
+	}()
+
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen,
+		"send_limit", cfg.SendLimit, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
+	// Ready once the policy port is bound. Redis is not needed for that: a
+	// request without Redis gets the on_redis_error action.
+	ready.Store(true)
+
+	err = srv.Serve(ctx, ln)
+	ready.Store(false)
+	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownDrain.D())
+	defer cancel()
+	_ = hs.Shutdown(sctx)
+	log.Info("policyd: stopped")
 	return err
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
