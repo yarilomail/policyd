@@ -1,0 +1,28 @@
+# Failure check on the stand: policyd loses its Redis, nothing else does.
+# The stand Redis (Valkey with Sentinel, namespace redis) is shared with
+# yarilo, so it is not stopped. This policy lets the policyd pods reach every
+# namespace but redis; with it applied (and the pods restarted, so no old
+# connection stays), each Redis call of policyd fails.
+#
+#   kubectl -n yarilo-relay apply -f hack/stand/no-redis.yaml
+#   kubectl -n yarilo-relay rollout restart deploy/policyd
+#   ... the check ...
+#   kubectl -n yarilo-relay delete -f hack/stand/no-redis.yaml
+#   kubectl -n yarilo-relay rollout restart deploy/policyd
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: policyd-no-redis
+  namespace: yarilo-relay
+spec:
+  podSelector:
+    matchLabels:
+      app: policyd
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [redis]
