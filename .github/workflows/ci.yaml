@@ -24,7 +24,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # A push whose tree passed Lint and Test on its pull request is not checked
+  # A push whose tree passed Lint, Test and Image start on its pull request is not checked
   # again; any other push, and a manual run, is.
   changes:
     name: Changes
@@ -50,10 +50,10 @@ jobs:
               --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || HIT=""
             if [ -n "${HIT}" ]; then
               echo "code=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::tree ${TREE} passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${HIT}; lint and test are skipped"
+              echo "::notice::tree ${TREE} passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${HIT}; lint, test and image start are skipped"
               exit 0
             fi
-            echo "tree ${TREE} has no gated-tree artifact; lint and test run"
+            echo "tree ${TREE} has no gated-tree artifact; lint, test and image start run"
           fi
           echo "code=true" >> "$GITHUB_OUTPUT"
 
@@ -160,10 +160,40 @@ jobs:
           # summary only.
           use-actions-summary: "false"
 
+  image:
+    name: Image start
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      # The image as the chart starts it: command and args from helm template.
+      - name: Build the image
+        run: docker build -t policyd:ci app/go
+
+      - name: Start it with the chart's args
+        run: bash hack/ci/image-start.sh policyd:ci redis://127.0.0.1:6379/0
+
+      - name: Stand Secrets script against a fake kubectl
+        run: bash hack/stand/secrets_test.sh
+
   record:
     name: Record the checked tree
-    needs: [lint, test]
-    if: github.event_name == 'pull_request' && needs.lint.result == 'success' && needs.test.result == 'success'
+    needs: [lint, test, image]
+    if: >-
+      github.event_name == 'pull_request' && needs.lint.result == 'success' &&
+      needs.test.result == 'success' && needs.image.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -187,13 +217,14 @@ jobs:
 
   build:
     name: Build & Push
-    # Lint and Test skipped by Changes count as passed.
+    # Lint, Test and Image start skipped by Changes count as passed.
     if: >-
       github.event_name == 'push' && !cancelled() &&
       contains(fromJSON('["success","skipped"]'), needs.lint.result) &&
       contains(fromJSON('["success","skipped"]'), needs.test.result) &&
+      contains(fromJSON('["success","skipped"]'), needs.image.result) &&
       needs.changes.result == 'success'
-    needs: [changes, lint, test]
+    needs: [changes, lint, test, image]
     runs-on: ubuntu-24.04
     concurrency:
       group: build-main-${{ github.ref }}
