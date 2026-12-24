@@ -1,0 +1,22 @@
+image:
+  # Docker Hub keeps every release tag; GHCR is the pruned CI working set.
+  repository: docker.io/0kaba0/policyd
+  # Empty: the chart's appVersion, the image this chart was released with.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+replicaCount: 1
+
+# Policy port; Postfix lists it in check_policy_service.
+policyPort: 12341
+# Admin port for yarctl policyd.
+adminPort: 12342
+# /healthz, /readyz, /metrics.
+metricsPort: 8081
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
