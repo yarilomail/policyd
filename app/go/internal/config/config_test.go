@@ -21,6 +21,8 @@ func TestDefaultsAreTheDecidedValues(t *testing.T) {
 		c.ConnIdleTimeout.D() != 330*time.Second || c.ConnMax != 1024 || c.ShutdownDrain.D() != 10*time.Second ||
 		c.ErrorLogInterval.D() != 60*time.Second ||
 		c.SQLDriver != "" || c.SQLTimeout.D() != 2*time.Second || c.SQLCacheTTL.D() != 60*time.Second || c.SQLMaxConns != 10 ||
+		c.ReceiveLimit != 1000 || c.AliasMaxHops != 5 || c.RecipientDelimiter != "" || c.AliasSQLQuery != "" ||
+		c.ReceiveRefusedAction != "450 4.7.1 Receiving limit reached, try again later" ||
 		c.SendRefusedAction != "450 4.7.1 Sending limit reached, try again later" ||
 		c.DeferAction != "451 4.3.0 Rate limit service unavailable" {
 		t.Fatalf("defaults = %+v", c)
@@ -179,6 +181,29 @@ func TestDatabaseKeys(t *testing.T) {
 	for _, ok := range []string{db + "conn_max: 5\nsql_max_conns: 5\nsql_cache_ttl: 0s\n", minimal + "conn_max: 1\n"} {
 		if _, err := Parse([]byte(ok)); err != nil {
 			t.Errorf("%q: %v", ok, err)
+		}
+	}
+}
+
+// The receiving and alias keys (owner, 2026-12-24): each check names its key.
+func TestReceiveAndAliasKeys(t *testing.T) {
+	t.Setenv("POLICYD_TEST_DSN", "x")
+	db := minimal + "sql_driver: postgres\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: SELECT %s\n"
+	if _, err := Parse([]byte(db + "alias_sql_query: SELECT goto FROM alias WHERE address = %s\nalias_max_hops: 1\nrecipient_delimiter: \"+\"\nreceive_limit: 0\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, cfg, key string }{
+		{"receive_limit below 0", minimal + "receive_limit: -1\n", "receive_limit"},
+		{"receive_refused_action not 4xx", minimal + "receive_refused_action: \"550 no\"\n", "receive_refused_action"},
+		{"alias query without driver", minimal + "alias_sql_query: SELECT %s\n", "alias_sql_query"},
+		{"alias query without %s", db + "alias_sql_query: SELECT goto\n", "alias_sql_query"},
+		{"alias_max_hops 0", minimal + "alias_max_hops: 0\n", "alias_max_hops"},
+		{"delimiter of two characters", minimal + "recipient_delimiter: \"+-\"\n", "recipient_delimiter"},
+		{"delimiter @", minimal + "recipient_delimiter: \"@\"\n", "recipient_delimiter"},
+		{"delimiter space", minimal + "recipient_delimiter: \" \"\n", "recipient_delimiter"},
+	} {
+		if _, err := Parse([]byte(tc.cfg)); err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%s: %v, want an error naming %s", tc.name, err, tc.key)
 		}
 	}
 }

@@ -47,6 +47,9 @@ type Config struct {
 	// SendLimit is the global sending limit: recipients for each clock hour.
 	// 0 is no limit.
 	SendLimit int64 `yaml:"send_limit"`
+	// ReceiveLimit is the global receiving limit: messages for each clock
+	// hour, counted on the mailbox of the recipient. 0 is no limit.
+	ReceiveLimit int64 `yaml:"receive_limit"`
 
 	KeyPrefix        string   `yaml:"key_prefix"`
 	RedisAddr        string   `yaml:"redis_addr"`
@@ -58,9 +61,10 @@ type Config struct {
 	RedisOpTimeout   Duration `yaml:"redis_op_timeout"`
 
 	// OnRedisError is "dunno" (let the mail through) or "defer".
-	OnRedisError      string `yaml:"on_redis_error"`
-	DeferAction       string `yaml:"defer_action"`
-	SendRefusedAction string `yaml:"send_refused_action"`
+	OnRedisError         string `yaml:"on_redis_error"`
+	DeferAction          string `yaml:"defer_action"`
+	SendRefusedAction    string `yaml:"send_refused_action"`
+	ReceiveRefusedAction string `yaml:"receive_refused_action"`
 
 	RequestMaxBytes      int      `yaml:"request_max_bytes"`
 	RequestMaxAttributes int      `yaml:"request_max_attributes"`
@@ -77,6 +81,12 @@ type Config struct {
 	SQLTimeout     Duration `yaml:"sql_timeout"`
 	SQLCacheTTL    Duration `yaml:"sql_cache_ttl"`
 	SQLMaxConns    int      `yaml:"sql_max_conns"`
+
+	// Aliases of the recipients, with the query of the relay that accepts
+	// the mail.
+	AliasSQLQuery      string `yaml:"alias_sql_query"`
+	AliasMaxHops       int    `yaml:"alias_max_hops"`
+	RecipientDelimiter string `yaml:"recipient_delimiter"`
 }
 
 // Defaults are the values the owner decided on 2026-12-24 (docs-internal#560).
@@ -86,11 +96,13 @@ func Defaults() Config {
 		MetricsListen:            ":8081",
 		MetricsReadHeaderTimeout: Duration(10 * time.Second),
 		SendLimit:                300,
+		ReceiveLimit:             1000,
 		KeyPrefix:                "yarilo:policyd:",
 		RedisOpTimeout:           Duration(2 * time.Second),
 		OnRedisError:             "dunno",
 		DeferAction:              "451 4.3.0 Rate limit service unavailable",
 		SendRefusedAction:        "450 4.7.1 Sending limit reached, try again later",
+		ReceiveRefusedAction:     "450 4.7.1 Receiving limit reached, try again later",
 		RequestMaxBytes:          65536,
 		RequestMaxAttributes:     100,
 		ConnIdleTimeout:          Duration(330 * time.Second),
@@ -100,6 +112,7 @@ func Defaults() Config {
 		SQLTimeout:               Duration(2 * time.Second),
 		SQLCacheTTL:              Duration(60 * time.Second),
 		SQLMaxConns:              10,
+		AliasMaxHops:             5,
 	}
 }
 
@@ -185,6 +198,9 @@ func (c Config) Check() error {
 	if c.SendLimit < 0 {
 		add("send_limit %d: want 0 (no limit) or more", c.SendLimit)
 	}
+	if c.ReceiveLimit < 0 {
+		add("receive_limit %d: want 0 (no limit) or more", c.ReceiveLimit)
+	}
 	if c.KeyPrefix == "" || !strings.HasSuffix(c.KeyPrefix, ":") {
 		add("key_prefix %q must be set and end in \":\"", c.KeyPrefix)
 	}
@@ -207,7 +223,7 @@ func (c Config) Check() error {
 	default:
 		add("on_redis_error %q: want dunno or defer", c.OnRedisError)
 	}
-	for _, a := range []struct{ key, v string }{{"defer_action", c.DeferAction}, {"send_refused_action", c.SendRefusedAction}} {
+	for _, a := range []struct{ key, v string }{{"defer_action", c.DeferAction}, {"send_refused_action", c.SendRefusedAction}, {"receive_refused_action", c.ReceiveRefusedAction}} {
 		if !actionCode.MatchString(a.v) {
 			add("%s %q must start with a 4xx code and a space: a temporary refusal only", a.key, a.v)
 		}
@@ -238,6 +254,9 @@ func (c Config) Check() error {
 		if c.LimitsSQLQuery != "" {
 			add("limits_sql_query needs sql_driver")
 		}
+		if c.AliasSQLQuery != "" {
+			add("alias_sql_query needs sql_driver")
+		}
 	case "mysql", "postgres", "sqlite":
 		if c.SQLDSN == "" {
 			add("sql_driver %s needs sql_dsn (empty, or its variable is not set)", c.SQLDriver)
@@ -247,6 +266,11 @@ func (c Config) Check() error {
 		} else if _, err := limits.ParseQuery(c.SQLDriver, c.LimitsSQLQuery); err != nil {
 			add("limits_sql_query %v", err)
 		}
+		if c.AliasSQLQuery != "" {
+			if _, err := limits.ParseQuery(c.SQLDriver, c.AliasSQLQuery); err != nil {
+				add("alias_sql_query %v", err)
+			}
+		}
 	default:
 		add("sql_driver %q: want mysql, postgres or sqlite", c.SQLDriver)
 	}
@@ -255,6 +279,12 @@ func (c Config) Check() error {
 	}
 	if c.SQLCacheTTL < 0 {
 		add("sql_cache_ttl must be 0 (no cache) or more")
+	}
+	if c.AliasMaxHops < 1 {
+		add("alias_max_hops %d: want 1 or more", c.AliasMaxHops)
+	}
+	if len(c.RecipientDelimiter) > 1 || c.RecipientDelimiter == "@" || strings.ContainsAny(c.RecipientDelimiter, " \t\r\n") {
+		add("recipient_delimiter %q: want one character other than @, or empty, as on the relay", c.RecipientDelimiter)
 	}
 	// A Postfix connection sends one request at a time, so more database
 	// connections than conn_max are never used.

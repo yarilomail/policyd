@@ -66,7 +66,8 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	t.Setenv("POLICYD_E2E_DSN", "file:"+filepath.Join(t.TempDir(), "missing", "users.db")+"?mode=ro")
 	cfg := "listen: " + policyAddr + "\nmetrics_listen: " + metricsAddr +
 		"\nredis_addr: redis://127.0.0.1:1/0\nredis_op_timeout: 200ms\non_redis_error: defer\nshutdown_drain: 1s\n" +
-		"sql_driver: sqlite\nsql_dsn: ${POLICYD_E2E_DSN}\nsql_timeout: 500ms\nlimits_sql_query: SELECT %s AS policyd_enabled\n"
+		"sql_driver: sqlite\nsql_dsn: ${POLICYD_E2E_DSN}\nsql_timeout: 500ms\nlimits_sql_query: SELECT %s AS policyd_enabled\n" +
+		"alias_sql_query: SELECT goto FROM alias WHERE address = %s\n"
 	if err := os.WriteFile(p, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +99,15 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 	_, _ = io.WriteString(c, "request=smtpd_access_policy\npolicy_context=send\nprotocol_state=RCPT\nsasl_username=a@b.cd\n\n")
-	line, err := bufio.NewReader(c).ReadString('\n')
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
 	if err != nil || line != "action=451 4.3.0 Rate limit service unavailable\n" {
 		t.Fatalf("reply = %q, %v; want the defer_action", line, err)
+	}
+	_, _ = br.ReadString('\n')
+	_, _ = io.WriteString(c, "request=smtpd_access_policy\npolicy_context=receive\nprotocol_state=RCPT\nrecipient=x@b.cd\n\n")
+	if line, err := br.ReadString('\n'); err != nil || line != "action=451 4.3.0 Rate limit service unavailable\n" {
+		t.Fatalf("receive reply = %q, %v; want the defer_action", line, err)
 	}
 
 	resp, err := http.Get("http://" + metricsAddr + "/metrics")
@@ -109,7 +116,7 @@ func TestServiceAnswersAndStops(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	for _, m := range []string{`yarilo_policyd_backend_errors_total{backend="redis"} 1`, `yarilo_policyd_backend_errors_total{backend="sql"} 1`,
+	for _, m := range []string{`yarilo_policyd_backend_errors_total{backend="redis"} 2`, `yarilo_policyd_backend_errors_total{backend="sql"} 2`,
 		`yarilo_policyd_sql_cache_total{result="miss"} 1`} {
 		if !strings.Contains(string(body), m) {
 			t.Fatalf("metrics lack %s:\n%s", m, body)

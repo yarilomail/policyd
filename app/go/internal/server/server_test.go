@@ -78,7 +78,7 @@ func newHandler(t *testing.T, extra string, fc *fakeCounter) (*Handler, *Metrics
 	m := NewMetrics()
 	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	cfg := testConfig(t, extra)
-	return NewHandler(cfg, fc, limits.NewResolver(nil, cfg.SendLimit, 0), m, log), m, lb
+	return NewHandler(cfg, fc, fc, limits.NewResolver(nil, cfg.SendLimit, cfg.ReceiveLimit, 0), nil, m, log), m, lb
 }
 
 func sendReq(state string) policy.Request {
@@ -134,7 +134,12 @@ func TestWrongStageOrContext(t *testing.T) {
 	}{
 		{"DATA", sendReq("DATA")},
 		{"MAIL", sendReq("MAIL")},
-		{"receive context, not served in step 1", func() policy.Request { r := sendReq("RCPT"); r["policy_context"] = "receive"; return r }()},
+		{"receive context at the end of the message", func() policy.Request {
+			r := sendReq("END-OF-MESSAGE")
+			r["policy_context"] = "receive"
+			return r
+		}()},
+		{"unknown context", func() policy.Request { r := sendReq("RCPT"); r["policy_context"] = "relay"; return r }()},
 		{"no context", func() policy.Request { r := sendReq("RCPT"); delete(r, "policy_context"); return r }()},
 		{"other request type", func() policy.Request { r := sendReq("RCPT"); r["request"] = "junk"; return r }()},
 	} {
@@ -154,8 +159,8 @@ func TestWrongStageOrContext(t *testing.T) {
 				t.Errorf("%s: %d ERROR lines on one connection, want 1", tc.name, n)
 			}
 			var total float64
-			for _, label := range []string{"send", "unknown"} {
-				for _, st := range []string{"DATA", "MAIL", "RCPT"} {
+			for _, label := range []string{"send", "receive", "unknown"} {
+				for _, st := range []string{"DATA", "MAIL", "RCPT", "END-OF-MESSAGE"} {
 					total += testutil.ToFloat64(m.Requests.WithLabelValues(label, st, "misconfigured"))
 				}
 			}
@@ -263,7 +268,7 @@ func startServer(t *testing.T, extra string, fc Counter) (string, *Metrics, *log
 	lb := &logBuf{}
 	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	m := NewMetrics()
-	srv := New(cfg, NewHandler(cfg, fc, limits.NewResolver(nil, cfg.SendLimit, 0), m, log), m, log)
+	srv := New(cfg, NewHandler(cfg, fc, fc, limits.NewResolver(nil, cfg.SendLimit, cfg.ReceiveLimit, 0), nil, m, log), m, log)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -474,7 +479,7 @@ func sqlHandler(t *testing.T, extra string, src limits.Source, fc *fakeCounter) 
 	lb := &logBuf{}
 	m := NewMetrics()
 	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	return NewHandler(cfg, fc, limits.NewResolver(src, cfg.SendLimit, cfg.SQLCacheTTL.D()), m, log), m, lb
+	return NewHandler(cfg, fc, fc, limits.NewResolver(src, cfg.SendLimit, cfg.ReceiveLimit, cfg.SQLCacheTTL.D()), nil, m, log), m, lb
 }
 
 func setv(n int64) limits.Value { return limits.Value{N: n, Set: true} }
@@ -627,5 +632,194 @@ func TestFailedRefreshKeepsTheMailboxLimitAndCountsTheError(t *testing.T) {
 	}
 	if lb.count("level=ERROR msg=\"policyd: limits_sql_query failed") != 1 {
 		t.Fatalf("want one ERROR line:\n%s", lb.String())
+	}
+}
+
+// aliasMap answers like the relay query: the row of the address, else the
+// @domain row.
+type aliasMap struct {
+	mu   sync.Mutex
+	rows map[string][]string
+	err  error
+}
+
+func (a *aliasMap) Targets(_ context.Context, addr string) ([]string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.err != nil {
+		return nil, a.err
+	}
+	if v, ok := a.rows[addr]; ok {
+		return v, nil
+	}
+	if i := strings.LastIndexByte(addr, '@'); i > 0 {
+		return a.rows[addr[i:]], nil
+	}
+	return nil, nil
+}
+
+func rcptReq(rcpt string) policy.Request {
+	return policy.Request{"request": "smtpd_access_policy", "policy_context": "receive", "protocol_state": "RCPT",
+		"recipient": rcpt, "client_address": "192.0.2.1", "instance": "9.8.7"}
+}
+
+// receiveHandler has a database with the given limits rows and alias rows.
+func receiveHandler(t *testing.T, extra string, rows map[string]limits.Row, al *aliasMap, fc *fakeCounter) (*Handler, *Metrics, *logBuf) {
+	t.Helper()
+	t.Setenv("POLICYD_TEST_DSN", "file::memory:")
+	cfg := testConfig(t, "sql_driver: sqlite\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: SELECT %s\nalias_sql_query: SELECT %s\n"+extra)
+	lb := &logBuf{}
+	m := NewMetrics()
+	log := slog.New(slog.NewTextHandler(lb, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var h *Handler
+	aliases := limits.NewAliases(al, cfg.AliasMaxHops, cfg.SQLCacheTTL.D(), func(err error) { h.SQLError("alias_sql_query", err) })
+	h = NewHandler(cfg, &fakeCounter{}, fc, limits.NewResolver(mapSource(rows), cfg.SendLimit, cfg.ReceiveLimit, cfg.SQLCacheTTL.D()), aliases, m, log)
+	return h, m, lb
+}
+
+type mapSource map[string]limits.Row
+
+func (s mapSource) Lookup(_ context.Context, addr string) (limits.Row, error) { return s[addr], nil }
+
+func TestReceiveCountsOnTheMailboxOfTheAlias(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 4}}
+	al := &aliasMap{rows: map[string][]string{"@c.test": {"catchall@c.test"}, "catchall@c.test": {"catchall@c.test"},
+		"info@a.test": {"bob@a.test"}, "bob@a.test": {"bob@a.test"}}}
+	h, m, lb := receiveHandler(t, "recipient_delimiter: \"+\"\n", map[string]limits.Row{
+		"bob@a.test": {Enabled: setv(1), ReceiveMailbox: setv(4)},
+	}, al, fc)
+	var cs connState
+	if a := h.Handle(context.Background(), rcptReq("<Info+news@A.test>"), &cs); a != "450 4.7.1 Receiving limit reached, try again later" {
+		t.Fatalf("over the limit of the mailbox = %q", a)
+	}
+	if a := h.Handle(context.Background(), rcptReq("someone@c.test"), &cs); a == "DUNNO" {
+		t.Fatalf("catch-all = %q", a)
+	}
+	want := []call{{"add", "bob@a.test", 1, 4}, {"add", "catchall@c.test", 1, 1000}}
+	if len(fc.calls) != 2 || fc.calls[0] != want[0] || fc.calls[1] != want[1] {
+		t.Fatalf("calls = %+v, want %+v", fc.calls, want)
+	}
+	if v := testutil.ToFloat64(m.Refusals.WithLabelValues("receive", "mailbox")); v != 1 {
+		t.Fatalf("receive refusals at the mailbox level = %v", v)
+	}
+	if !strings.Contains(lb.String(), "mailbox=bob@a.test recipient=info@a.test") {
+		t.Fatalf("refusal log lacks the mailbox and the recipient:\n%s", lb.String())
+	}
+	if v := testutil.ToFloat64(m.Requests.WithLabelValues("receive", "RCPT", "refused")); v != 2 {
+		t.Fatalf("refused receive requests = %v", v)
+	}
+}
+
+func TestReceiveSeveralMailboxesAndOutsideTheLimits(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	al := &aliasMap{rows: map[string][]string{"team@a.test": {"x@a.test", "y@a.test"}, "x@a.test": {"x@a.test"}, "y@a.test": {"y@a.test"},
+		"off@a.test": {"off@a.test"}}}
+	h, m, _ := receiveHandler(t, "receive_limit: 77\n", map[string]limits.Row{
+		"x@a.test": {Enabled: setv(1), ReceiveMailbox: setv(1)}, "off@a.test": {Enabled: setv(0)},
+	}, al, fc)
+	var cs connState
+	_ = h.Handle(context.Background(), rcptReq("team@a.test"), &cs)
+	if len(fc.calls) != 1 || fc.calls[0] != (call{"add", "team@a.test", 1, 77}) {
+		t.Fatalf("calls = %+v, want the alias address with the global limit", fc.calls)
+	}
+	if a := h.Handle(context.Background(), rcptReq("off@a.test"), &cs); a != "DUNNO" || len(fc.calls) != 1 {
+		t.Fatalf("limits_enabled 0 = %q, calls %+v", a, fc.calls)
+	}
+	if v := testutil.ToFloat64(m.Requests.WithLabelValues("receive", "RCPT", "exempt")); v != 1 {
+		t.Fatalf("exempt = %v", v)
+	}
+}
+
+// A loop in the alias table and a failed alias query give the global limit
+// on the address of the recipient; the failed query is a sql backend error,
+// logged once in error_log_interval; the loop is a warning.
+func TestReceiveAliasLoopAndFailure(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: true}}
+	al := &aliasMap{rows: map[string][]string{"l1@a.test": {"l2@a.test"}, "l2@a.test": {"l1@a.test"}}}
+	h, m, lb := receiveHandler(t, "receive_limit: 50\nsql_cache_ttl: 0s\n", nil, al, fc)
+	var cs connState
+	_ = h.Handle(context.Background(), rcptReq("l1@a.test"), &cs)
+	if fc.calls[0] != (call{"add", "l1@a.test", 1, 50}) || lb.count("level=WARN msg=\"policyd: the alias table does not resolve") != 1 {
+		t.Fatalf("loop: calls %+v, log:\n%s", fc.calls, lb.String())
+	}
+	al.mu.Lock()
+	al.err = errors.New("connection refused")
+	al.mu.Unlock()
+	_ = h.Handle(context.Background(), rcptReq("u@a.test"), &cs)
+	_ = h.Handle(context.Background(), rcptReq("v@a.test"), &cs)
+	if fc.calls[1] != (call{"add", "u@a.test", 1, 50}) || fc.calls[2] != (call{"add", "v@a.test", 1, 50}) {
+		t.Fatalf("failure: calls %+v, want the raw addresses with the global limit", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("sql")); v < 2 {
+		t.Fatalf("sql backend errors = %v, want one for each failed query", v)
+	}
+	if n := lb.count("level=ERROR msg=\"policyd: alias_sql_query failed"); n != 1 {
+		t.Fatalf("%d ERROR lines, want 1:\n%s", n, lb.String())
+	}
+}
+
+func TestReceiveRecipientChecks(t *testing.T) {
+	fc := &fakeCounter{}
+	h, m, _ := receiveHandler(t, "", nil, &aliasMap{}, fc)
+	var cs connState
+	for _, r := range []string{"", "nobody", "a b@c.d"} {
+		if a := h.Handle(context.Background(), rcptReq(r), &cs); a != "DUNNO" {
+			t.Errorf("recipient %q = %q", r, a)
+		}
+	}
+	if len(fc.calls) != 0 {
+		t.Fatalf("the counter was called: %+v", fc.calls)
+	}
+	if v := testutil.ToFloat64(m.Requests.WithLabelValues("receive", "RCPT", "error")); v != 3 {
+		t.Fatalf("receive errors = %v", v)
+	}
+	for in, want := range map[string]string{"a+b@d": "a@d", "a@d": "a@d", "+a@d": "+a@d", "a+b+c@d": "a@d"} {
+		if got := stripDelimiter(in, "+"); got != want {
+			t.Errorf("stripDelimiter(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := stripDelimiter("a+b@d", ""); got != "a+b@d" {
+		t.Errorf("no delimiter: %q", got)
+	}
+}
+
+func TestReceiveRedisFailure(t *testing.T) {
+	fc := &fakeCounter{err: errors.New("redis down")}
+	h, m, _ := receiveHandler(t, "on_redis_error: defer\n", nil, &aliasMap{}, fc)
+	var cs connState
+	if a := h.Handle(context.Background(), rcptReq("a@b.test"), &cs); a != "451 4.3.0 Rate limit service unavailable" {
+		t.Fatalf("redis failure = %q", a)
+	}
+	if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 1 {
+		t.Fatalf("redis errors = %v", v)
+	}
+}
+
+func TestReceiveNoLimitAndFirstRefusal(t *testing.T) {
+	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 3, FirstRefusal: true}}
+	h, _, lb := receiveHandler(t, "", map[string]limits.Row{"z@a.test": {Enabled: setv(1), ReceiveMailbox: setv(0)}}, &aliasMap{}, fc)
+	var cs connState
+	if a := h.Handle(context.Background(), rcptReq("z@a.test"), &cs); a != "DUNNO" || len(fc.calls) != 0 {
+		t.Fatalf("receive limit 0 = %q, calls %+v", a, fc.calls)
+	}
+	_ = h.Handle(context.Background(), rcptReq("w@a.test"), &cs)
+	if lb.count("level=INFO msg=\"policyd: receiving limit reached\"") != 1 {
+		t.Fatalf("want one INFO refusal line:\n%s", lb.String())
+	}
+}
+
+func TestRequestTimeout(t *testing.T) {
+	t.Setenv("POLICYD_TEST_DSN", "x")
+	for _, tc := range []struct {
+		extra string
+		want  time.Duration
+	}{
+		{"redis_op_timeout: 1s\n", time.Second},
+		{"redis_op_timeout: 1s\nsql_driver: sqlite\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: SELECT %s\nsql_timeout: 2s\n", 3 * time.Second},
+		{"redis_op_timeout: 1s\nsql_driver: sqlite\nsql_dsn: ${POLICYD_TEST_DSN}\nlimits_sql_query: SELECT %s\nsql_timeout: 2s\nalias_sql_query: SELECT %s\nalias_max_hops: 3\n", 13 * time.Second},
+	} {
+		if got := New(testConfig(t, tc.extra), nil, nil, nil).requestTimeout(); got != tc.want {
+			t.Errorf("%q: %v, want %v", tc.extra, got, tc.want)
+		}
 	}
 }

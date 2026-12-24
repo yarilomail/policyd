@@ -6,10 +6,11 @@ in one clock hour. Limits for mailboxes and domains come from the user
 database; a global limit comes from the configuration; the counters are in
 Redis.
 
-Status: the sending limit. policyd counts the recipients each mailbox sends
-to in one clock hour. The limit of a mailbox comes from the user database:
-the mailbox limit, else the domain limit, else the global `send_limit`. The
-receiving limit and the admin port come in the next pull requests.
+Status: the sending and the receiving limit. policyd counts the recipients
+each mailbox sends to, and the messages each mailbox receives, in one clock
+hour. The limit of a mailbox comes from the user database: the mailbox
+limit, else the domain limit, else the global `send_limit` or
+`receive_limit`. The admin port comes in the next pull request.
 
 ## Postfix configuration
 
@@ -21,10 +22,26 @@ smtpd_end_of_data_restrictions = check_policy_service { inet:policyd:12341,
     timeout=10s, default_action=DUNNO, policy_context=send }
 ```
 
+```
+# main.cf of the relay that takes mail from the internet, last in the list,
+# after reject_unlisted_recipient
+smtpd_recipient_restrictions = ... reject_unlisted_recipient,
+    check_policy_service { inet:policyd:12341, timeout=10s,
+    default_action=DUNNO, policy_context=receive }
+```
+
 At RCPT policyd refuses a recipient when the limit of the hour is already
 reached. At the end of the message it adds `recipient_count` and refuses the
 whole message when the total goes over the limit. A refusal is
 `send_refused_action` (`450 4.7.1 ...`): the client can try again later.
+
+On the receiving relay policyd counts each recipient at RCPT on the mailbox
+it goes to, and refuses that recipient with `receive_refused_action` when
+the mailbox is over its limit. With `alias_sql_query` (the alias query of
+that relay) policyd follows the aliases: the row of the address, else the
+`@domain` row. An alias to several mailboxes counts on its own address with
+the global limit. A loop, more than `alias_max_hops` rows or a failed query
+gives the global limit on the address of the recipient.
 
 ## Configuration
 

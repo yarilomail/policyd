@@ -137,7 +137,7 @@ func openTestDB(t *testing.T, driver, dsn string) testDB {
 // The cascade over the Appendix C query, on each database.
 func TestCascadeOnEachDatabase(t *testing.T) {
 	for _, td := range testDBs(t) {
-		r := NewResolver(NewSQL(td.db, td.query, 5*time.Second), 300, 0)
+		r := NewResolver(NewSQL(td.db, td.query, 5*time.Second), 300, 1000, 0)
 		for _, tc := range []struct {
 			addr    string
 			enabled bool
@@ -213,7 +213,7 @@ func TestBusyPoolWaitsAtMostTheTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = held.Close() }()
-	r := NewResolver(NewSQL(db, td.query, 200*time.Millisecond), 300, 0)
+	r := NewResolver(NewSQL(db, td.query, 200*time.Millisecond), 300, 1000, 0)
 	start := time.Now()
 	d := r.Send(context.Background(), "own@a.test")
 	took := time.Since(start)

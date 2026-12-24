@@ -156,12 +156,16 @@ func (s *Server) readFailed(conn net.Conn, err error) {
 	}
 }
 
-// requestTimeout is the longest a request may take: one database query and
-// the Redis commands.
+// requestTimeout is the longest a request may take: the Redis commands, the
+// limits query and, with aliases, one alias query for each hop, the @domain
+// row and the last mailbox.
 func (s *Server) requestTimeout() time.Duration {
 	t := s.cfg.RedisOpTimeout.D()
 	if s.cfg.SQLDriver != "" {
 		t += s.cfg.SQLTimeout.D()
+		if s.cfg.AliasSQLQuery != "" {
+			t += time.Duration(s.cfg.AliasMaxHops+2) * s.cfg.SQLTimeout.D()
+		}
 	}
 	return t
 }
