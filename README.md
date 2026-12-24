@@ -96,7 +96,10 @@ The token is only `${ENV}`. An empty `admin_listen` turns the port off;
 then no other admin key is needed. No log line shows the token or a path.
 The chart makes the token Secret once (`<release>-policyd-api-token`) and
 the certificate from an existing Secret, cert-manager, or the internal CA
-Secret of yarilo (`admin.tls`).
+Secret of yarilo (`admin.tls`). When the certificate, key or CA file changes,
+policyd reads it again on the next connection, with no restart; a file that
+cannot be used keeps the last good set, with one log line in
+`error_log_interval`.
 
 ## Layout
 

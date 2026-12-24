@@ -131,7 +131,7 @@ func run(args []string, out io.Writer) error {
 	// off with an empty admin_listen. No message shows the token or a path.
 	var as *http.Server
 	if cfg.AdminListen != "" {
-		tc, err := admin.TLSConfig(cfg.AdminTLSCert, cfg.AdminTLSKey, cfg.AdminTLSCA, cfg.AdminTLSRoles, log)
+		tc, err := admin.TLSConfig(cfg.AdminTLSCert, cfg.AdminTLSKey, cfg.AdminTLSCA, cfg.AdminTLSRoles, log, cfg.ErrorLogInterval.D())
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -99,7 +100,7 @@ func adminServer(t *testing.T, ca *pki, roles []string, token string) (string, *
 	}
 	var logs bytes.Buffer
 	tc, err := TLSConfig(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt"), roles,
-		slog.New(slog.NewTextHandler(&logs, nil)))
+		slog.New(slog.NewTextHandler(&logs, nil)), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestTLSConfigErrorsNameNoPath(t *testing.T) {
 		{filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), missing, "admin_tls_ca: file not found"},
 		{filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "empty.pem"), "admin_tls_ca: no certificate"},
 	} {
-		_, err := TLSConfig(tc.cert, tc.key, tc.ca, []string{"admin"}, log)
+		_, err := TLSConfig(tc.cert, tc.key, tc.ca, []string{"admin"}, log, time.Minute)
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), dir) {
 			t.Errorf("%v, want %q and no path", err, tc.want)
 		}
@@ -276,5 +277,81 @@ func TestAdminBadUserIs400(t *testing.T) {
 	c, k := ca.issue(t, "console", []string{"admin" + RoleSuffix}, nil, x509.ExtKeyUsageClientAuth)
 	if code, body, err := get(client(t, ca, c, k), url+"/api/policyd/status?user=bad", "t0ken"); err != nil || code != http.StatusBadRequest || !strings.Contains(body, "not a valid") {
 		t.Errorf("bad user: %d %q %v", code, body, err)
+	}
+}
+
+// writeServerFiles writes a server certificate of ca and ca itself into dir.
+func writeServerFiles(t *testing.T, dir string, ca *pki, when time.Time) {
+	t.Helper()
+	cp, kp := ca.issue(t, "policyd", []string{"policyd-internal"}, []net.IP{net.ParseIP("127.0.0.1")}, x509.ExtKeyUsageServerAuth)
+	for name, b := range map[string][]byte{"tls.crt": cp, "tls.key": kp, "ca.crt": ca.pem} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The files are replaced while the server runs: a new connection gets the
+// new certificate and a client of the new CA goes through, with no restart.
+// A file that cannot be used keeps the last good set, logged once in the
+// interval.
+func TestTLSFilesAreReadAgain(t *testing.T) {
+	dir := t.TempDir()
+	oldCA, newCA := newPKI(t, "old-ca"), newPKI(t, "new-ca")
+	start := time.Now().Add(-time.Hour)
+	writeServerFiles(t, dir, oldCA, start)
+	var logs bytes.Buffer
+	tc, err := TLSConfig(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt"),
+		[]string{"admin"}, slog.New(slog.NewTextHandler(&logs, nil)), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewUnstartedServer(Handler(&fakeService{}, "t0ken", time.Now(), 65536))
+	s.TLS = tc
+	s.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(io.Discard, nil), slog.LevelDebug)
+	s.StartTLS()
+	defer s.Close()
+	status := s.URL + "/api/policyd/status?user=a@b.test"
+	fresh := func(ca *pki) *http.Client {
+		c, k := ca.issue(t, "console", []string{"admin" + RoleSuffix}, nil, x509.ExtKeyUsageClientAuth)
+		cl := client(t, ca, c, k)
+		cl.Transport.(*http.Transport).DisableKeepAlives = true
+		return cl
+	}
+	if code, _, err := get(fresh(oldCA), status, "t0ken"); err != nil || code != http.StatusOK {
+		t.Fatalf("old CA before the change: %d %v", code, err)
+	}
+
+	writeServerFiles(t, dir, newCA, start.Add(time.Minute))
+	if code, _, err := get(fresh(newCA), status, "t0ken"); err != nil || code != http.StatusOK {
+		t.Fatalf("new CA after the change: %d %v", code, err)
+	}
+	if _, _, err := get(fresh(oldCA), status, "t0ken"); err == nil {
+		t.Fatal("old CA after the change: the request went through")
+	}
+	if !strings.Contains(logs.String(), "read again") {
+		t.Errorf("the reload is not logged:\n%s", logs.String())
+	}
+
+	// A broken key: the last good set stays, one line in the interval.
+	for i := 0; i < 3; i++ {
+		p := filepath.Join(dir, "tls.key")
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("broken %d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, start.Add(time.Duration(2+i)*time.Minute), start.Add(time.Duration(2+i)*time.Minute))
+		if code, _, err := get(fresh(newCA), status, "t0ken"); err != nil || code != http.StatusOK {
+			t.Fatalf("broken key %d: %d %v, want the last good certificate", i, code, err)
+		}
+	}
+	if n := strings.Count(logs.String(), "cannot be used; the last good ones stay in use"); n != 1 {
+		t.Errorf("%d lines about the broken files, want 1:\n%s", n, logs.String())
+	}
+	if strings.Contains(logs.String(), dir) {
+		t.Errorf("a path is in the log:\n%s", logs.String())
 	}
 }

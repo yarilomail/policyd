@@ -17,6 +17,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yarilomail/policyd/internal/server"
@@ -36,12 +37,82 @@ type Service interface {
 // TLSConfig is the server side of the admin port: TLS 1.3, a client
 // certificate from caFile, and a role in roles. No error names a file: the
 // paths stay out of the log.
-func TLSConfig(certFile, keyFile, caFile string, roles []string, log *slog.Logger) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+//
+// The files are read again when they change, with no restart: each new
+// connection compares their size and time with the last read. A file that
+// cannot be used keeps the last good set in use, with one line in the log
+// in each logEvery.
+func TLSConfig(certFile, keyFile, caFile string, roles []string, log *slog.Logger, logEvery time.Duration) (*tls.Config, error) {
+	r := &reloader{files: [3]string{certFile, keyFile, caFile}, roles: roles, log: log, logEvery: logEvery}
+	cfg, err := r.load()
+	if err != nil {
+		return nil, err
+	}
+	r.cfg, r.stamps = cfg, r.stat()
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return r.current(), nil },
+	}, nil
+}
+
+// stamp is what tells a changed file: its size and modification time.
+type stamp struct {
+	size int64
+	mod  time.Time
+}
+
+type reloader struct {
+	files    [3]string // certificate, key, CA
+	roles    []string
+	log      *slog.Logger
+	logEvery time.Duration
+
+	mu      sync.Mutex
+	cfg     *tls.Config
+	stamps  [3]stamp
+	lastLog time.Time
+}
+
+func (r *reloader) stat() [3]stamp {
+	var out [3]stamp
+	for i, f := range r.files {
+		if fi, err := os.Stat(f); err == nil {
+			out[i] = stamp{size: fi.Size(), mod: fi.ModTime()}
+		}
+	}
+	return out
+}
+
+// current is the configuration for a new connection: read again when a file
+// changed; the last good one when the new files cannot be used.
+func (r *reloader) current() *tls.Config {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.stat()
+	if now == r.stamps {
+		return r.cfg
+	}
+	cfg, err := r.load()
+	if err != nil {
+		// The files can be in the middle of an update: try again on the
+		// next connection, log at most once in logEvery.
+		if t := time.Now(); t.Sub(r.lastLog) >= r.logEvery {
+			r.lastLog = t
+			r.log.Error("policyd: the admin TLS files changed and cannot be used; the last good ones stay in use", "err", err.Error())
+		}
+		return r.cfg
+	}
+	r.cfg, r.stamps = cfg, now
+	r.log.Info("policyd: the admin TLS files are read again")
+	return cfg
+}
+
+func (r *reloader) load() (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(r.files[0], r.files[1])
 	if err != nil {
 		return nil, fmt.Errorf("admin_tls_cert and admin_tls_key: %s", reason(err, "not a certificate and its key"))
 	}
-	pem, err := os.ReadFile(caFile)
+	pem, err := os.ReadFile(r.files[2])
 	if err != nil {
 		return nil, fmt.Errorf("admin_tls_ca: %s", reason(err, "cannot be read"))
 	}
@@ -49,6 +120,7 @@ func TLSConfig(certFile, keyFile, caFile string, roles []string, log *slog.Logge
 	if !pool.AppendCertsFromPEM(pem) {
 		return nil, errors.New("admin_tls_ca: no certificate in the file")
 	}
+	roles, log := r.roles, r.log
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientCAs:    pool,
