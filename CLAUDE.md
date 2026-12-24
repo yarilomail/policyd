@@ -16,6 +16,19 @@ Rules for anyone who changes this repository, people and agents alike.
   descriptions, code or documentation: no `Co-Authored-By`, no "Generated
   with" lines.
 
+## Issue labels
+
+Set the labels with `--label` when you create the issue, not after.
+
+- Exactly one type label: `bug`, `enhancement`, `phase`, `decision`,
+  `documentation` or `question`. `phase` is never set with `enhancement`.
+- A severity label only on a `bug`, and only when it applies: `data-loss`,
+  `security`.
+- Area labels when they apply: `config`, `testing`, `performance`,
+  `release`, `architecture-first`, `dependencies`.
+
+After you create the issue, read its labels back with `gh issue view`.
+
 ## No references to the reference product
 
 Code, comments, commit messages, pull request titles and descriptions,

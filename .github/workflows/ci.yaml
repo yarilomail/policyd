@@ -165,9 +165,8 @@ jobs:
   build:
     name: Build & Push
     # Lint and Test skipped by Changes count as passed.
-    # The image is built from main only.
     if: >-
-      github.event_name == 'push' && github.ref_name == 'main' && !cancelled() &&
+      github.event_name == 'push' && !cancelled() &&
       contains(fromJSON('["success","skipped"]'), needs.lint.result) &&
       contains(fromJSON('["success","skipped"]'), needs.test.result) &&
       needs.changes.result == 'success'
@@ -179,6 +178,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      # The keyless cosign signature of the release chart is issued for this workflow's identity.
+      id-token: write
 
     steps:
       - name: Checkout
@@ -191,8 +192,9 @@ jobs:
         run: |
           APP_VERSION=$(awk '/^appVersion:/{gsub(/"/, ""); print $2}' helm/Chart.yaml)
           RELEASE_TAG="v${APP_VERSION}"
+          # Releases come from main only; develop builds carry the -dev.N version as a tag.
           IS_RELEASE=false
-          if ! git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | grep -q "${RELEASE_TAG}"; then
+          if [ "${GITHUB_REF_NAME}" = main ] && ! git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | grep -q "${RELEASE_TAG}"; then
             IS_RELEASE=true
           fi
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
@@ -209,8 +211,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Docker Hub keeps releases and latest only.
+      # Docker Hub keeps releases and latest only; develop pushes to GHCR alone.
       - name: Log in to Docker Hub
+        if: github.ref_name == 'main'
         uses: docker/login-action@v4.8.0
         with:
           registry: docker.io
@@ -224,11 +227,14 @@ jobs:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
             type=sha,prefix=,format=short
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
+            type=raw,value=develop,enable=${{ github.ref_name == 'develop' }}
+            type=raw,value=${{ steps.version.outputs.app_version }},enable=${{ github.ref_name == 'develop' }}
             type=raw,value=${{ steps.version.outputs.app_version }},enable=${{ steps.version.outputs.is_release == 'true' }}
 
       - name: Extract metadata (Docker Hub)
         id: meta_hub
+        if: github.ref_name == 'main'
         uses: docker/metadata-action@v6.2.0
         with:
           images: ${{ env.DOCKERHUB_IMAGE }}
@@ -308,6 +314,7 @@ jobs:
             --notes-file RELEASE_NOTES.md
 
       - name: Update Docker Hub description
+        if: github.ref_name == 'main'
         uses: peter-evans/dockerhub-description@v5
         with:
           username: 0kaba0
@@ -322,3 +329,38 @@ jobs:
           package-type: container
           min-versions-to-keep: 10
           token: ${{ secrets.GHCR_DELETE_TOKEN }}
+
+      ## The chart goes to ghcr.io/<owner>/charts on a release, which Artifact
+      ## Hub indexes.
+      - name: Set up Helm
+        if: steps.version.outputs.is_release == 'true'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v3.19.0
+
+      - name: Set up ORAS
+        if: steps.version.outputs.is_release == 'true'
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: Install cosign
+        if: steps.version.outputs.is_release == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Push and sign the Helm chart
+        if: steps.version.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts"
+          VERSION="${{ steps.version.outputs.app_version }}"
+          echo "${GH_TOKEN}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          echo "${GH_TOKEN}" | cosign login ghcr.io --username "${{ github.actor }}" --password-stdin
+          echo "${GH_TOKEN}" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
+          # A published chart version is never overwritten.
+          if ! helm show chart "oci://${REPO}/policyd" --version "${VERSION}" >/dev/null 2>&1; then
+            helm package helm --destination "${RUNNER_TEMP}/chart"
+            helm push "${RUNNER_TEMP}/chart/policyd-${VERSION}.tgz" "oci://${REPO}"
+          fi
+          hack/release/sign-chart.sh "${REPO}/policyd" "${VERSION}" ci.yaml
