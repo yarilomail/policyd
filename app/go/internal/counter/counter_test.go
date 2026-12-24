@@ -350,3 +350,58 @@ func TestTTLAtTheEndOfTheHour(t *testing.T) {
 		t.Fatalf("ttl a minute before the end = %v", d)
 	}
 }
+
+// Peek reads the count of the current hour and changes nothing; Reset
+// deletes that one key and nothing else.
+func TestPeekAndReset(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	p := prefix(t)
+	now := time.Date(2026, 12, 24, 10, 30, 0, 0, time.UTC)
+	c := New(rdb, p, "send", 2*time.Second).WithClock(func() time.Time { return now })
+	if u, err := c.Peek(ctx, "a@b"); err != nil || u.Used != 0 || u.Key != p+"send:a@b:2026122410" || !u.HourEnd.Equal(now.Truncate(time.Hour).Add(time.Hour)) {
+		t.Fatalf("peek of nothing = %+v, %v", u, err)
+	}
+	if _, err := c.Add(ctx, "a@b", 3, 10); err != nil {
+		t.Fatal(err)
+	}
+	earlier := p + "send:a@b:2026122409"
+	_ = rdb.Set(ctx, earlier, 7, time.Hour).Err()
+	defer rdb.Del(ctx, earlier)
+	if u, _ := c.Peek(ctx, "a@b"); u.Used != 3 {
+		t.Fatalf("peek = %+v, want 3", u)
+	}
+	if u, _ := c.Peek(ctx, "a@b"); u.Used != 3 {
+		t.Fatalf("a second peek = %+v: peek must not change the count", u)
+	}
+	u, existed, err := c.Reset(ctx, "a@b")
+	if err != nil || !existed || u.Key != p+"send:a@b:2026122410" {
+		t.Fatalf("reset = %+v %v %v", u, existed, err)
+	}
+	if n, _ := rdb.Exists(ctx, u.Key).Result(); n != 0 {
+		t.Fatal("the key of the hour is still there")
+	}
+	if v, _ := rdb.Get(ctx, earlier).Int(); v != 7 {
+		t.Fatalf("the earlier hour = %d, want 7 kept", v)
+	}
+	if _, existed, _ := c.Reset(ctx, "a@b"); existed {
+		t.Fatal("a second reset found a key")
+	}
+	down := New(redisDown(t), p, "send", 200*time.Millisecond)
+	if _, err := down.Peek(ctx, "a@b"); err == nil {
+		t.Error("peek without Redis: no error")
+	}
+	if _, _, err := down.Reset(ctx, "a@b"); err == nil {
+		t.Error("reset without Redis: no error")
+	}
+}
+
+func redisDown(t *testing.T) redis.UniversalClient {
+	t.Helper()
+	rdb, err := NewClient(ClientOptions{Addr: "redis://127.0.0.1:1/0", OpTimeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb
+}

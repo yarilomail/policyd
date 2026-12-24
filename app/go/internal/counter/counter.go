@@ -155,3 +155,36 @@ func (c *Counter) markRefusal(ctx context.Context, h hour, t time.Time) (bool, e
 	}
 	return ok, nil
 }
+
+// Usage is the count of mailbox in the current clock hour, for the admin
+// port: it reads and changes nothing else.
+type Usage struct {
+	Key     string // the Redis key of the hour
+	Used    int64
+	HourEnd time.Time
+}
+
+// Peek reads the count of the current hour.
+func (c *Counter) Peek(ctx context.Context, mailbox string) (Usage, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
+	defer cancel()
+	h := c.hourOf(mailbox, c.now())
+	used, err := c.rdb.Get(ctx, h.count).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return Usage{}, fmt.Errorf("counter: get: %w", err)
+	}
+	return Usage{Key: h.count, Used: used, HourEnd: h.end}, nil
+}
+
+// Reset deletes the count of the current hour, only that key, and reports
+// whether there was one.
+func (c *Counter) Reset(ctx context.Context, mailbox string) (Usage, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
+	defer cancel()
+	h := c.hourOf(mailbox, c.now())
+	n, err := c.rdb.Del(ctx, h.count).Result()
+	if err != nil {
+		return Usage{}, false, fmt.Errorf("counter: del: %w", err)
+	}
+	return Usage{Key: h.count, HourEnd: h.end}, n == 1, nil
+}

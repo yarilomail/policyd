@@ -42,9 +42,39 @@ spec:
             - name: metrics
               containerPort: {{ .Values.metricsPort }}
               protocol: TCP
+            {{- if include "policyd.adminOn" . }}
+            - name: admin
+              containerPort: {{ .Values.adminPort }}
+              protocol: TCP
+            {{- end }}
           args: ["-config", "/etc/policyd/policyd.yaml"]
-          {{- if or .Values.redis.passwordSecret.name .Values.redis.sentinelPasswordSecret.name .Values.config.sql_driver }}
+          {{- if or .Values.redis.passwordSecret.name .Values.redis.sentinelPasswordSecret.name .Values.config.sql_driver (include "policyd.adminOn" .) }}
           env:
+            {{- if include "policyd.adminOn" . }}
+            - name: POLICYD_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "policyd.adminTokenSecret" . }}
+                  key: token
+            # yarctl in this pod: the policyd plane, over the admin port.
+            - name: YARILO_ADMIN_TYPE
+              value: policyd
+            - name: YARILO_API_URL
+              value: {{ printf "https://127.0.0.1:%d" (int .Values.adminPort) | quote }}
+            - name: YARILO_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "policyd.adminTokenSecret" . }}
+                  key: token
+            - name: YARILO_ADMIN_TLS_CERT
+              value: /etc/policyd-tls/tls.crt
+            - name: YARILO_ADMIN_TLS_KEY
+              value: /etc/policyd-tls/tls.key
+            - name: YARILO_ADMIN_TLS_CA
+              value: /etc/policyd-tls/ca.crt
+            - name: YARILO_ADMIN_TLS_SERVER_NAME
+              value: {{ include "policyd.adminServerName" . | quote }}
+            {{- end }}
             {{- with .Values.redis.passwordSecret }}{{ if .name }}
             - name: POLICYD_REDIS_PASSWORD
               valueFrom:
@@ -79,6 +109,11 @@ spec:
             - name: config
               mountPath: /etc/policyd
               readOnly: true
+            {{- if include "policyd.adminOn" . }}
+            - name: admin-tls
+              mountPath: /etc/policyd-tls
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -87,6 +122,11 @@ spec:
         - name: config
           configMap:
             name: {{ .Release.Name }}
+        {{- if include "policyd.adminOn" . }}
+        - name: admin-tls
+          secret:
+            secretName: {{ include "policyd.adminTLSSecret" . }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
