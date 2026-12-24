@@ -49,11 +49,8 @@ type Resolver struct {
 
 // entry is what the cache keeps for one address until expires.
 type entry struct {
-	row  Row
-	good bool // row is an answer of the database
-	// kept: the last refresh failed and row is the earlier answer, kept in
-	// use until a refresh succeeds.
-	kept    bool
+	row     Row
+	good    bool // row is an answer of the database
 	err     error
 	expires time.Time
 }
@@ -142,7 +139,7 @@ func (r *Resolver) lookup(ctx context.Context, addr string) (entry, error, bool)
 	case err == nil:
 		e = entry{row: row, good: true}
 	case have && old.good:
-		e = entry{row: old.row, good: true, kept: true, err: err}
+		e = entry{row: old.row, good: true, err: err}
 	default:
 		e = entry{err: err}
 	}
@@ -155,17 +152,16 @@ func (r *Resolver) lookup(ctx context.Context, addr string) (entry, error, bool)
 	return e, err, false
 }
 
-// sweep runs once in each ttl. It removes an entry one ttl after it
-// expired, so an expired answer is still there to keep when its refresh
-// fails; the cache then holds the addresses of the last three ttl. An entry
-// whose answer is kept through a failed refresh is never removed: it goes
-// only after a refresh succeeds and it expires unused.
+// sweep runs once in each ttl and removes the expired entries without a good
+// answer. A good answer is never removed: it is what the address gets while
+// the database fails, however long ago it was read. So the cache holds one
+// entry for each mailbox that sent mail since the start of the process.
 func (r *Resolver) sweep(t time.Time) {
 	if t.Before(r.nextSweep) {
 		return
 	}
 	for k, e := range r.cache {
-		if !e.kept && !t.Before(e.expires.Add(r.ttl)) {
+		if !e.good && !t.Before(e.expires) {
 			delete(r.cache, k)
 		}
 	}

@@ -101,15 +101,17 @@ func TestCacheKeepsEachAddressForTheTTL(t *testing.T) {
 		t.Fatalf("cached failure = %+v, %d queries", d, src.calls)
 	}
 
-	// Expired entries go one ttl after they expire: three ttl later only the
-	// new address is left.
+	// The sweep removes expired entries without a good answer only: the
+	// failed b@d goes, the good a@d stays, c@d is new.
 	now = now.Add(3 * time.Minute)
 	_ = r.Send(context.Background(), "c@d")
 	r.mu.Lock()
+	_, a := r.cache["a@d"]
+	_, b := r.cache["b@d"]
 	n := len(r.cache)
 	r.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("cache holds %d addresses, want 1", n)
+	if !a || b || n != 2 {
+		t.Fatalf("cache: a@d %v, b@d %v, %d entries; want a@d and c@d", a, b, n)
 	}
 }
 
@@ -202,14 +204,22 @@ func TestRecoveryTakesTheChangedLimit(t *testing.T) {
 	if d := r.Send(context.Background(), "own@d"); d.Err != nil || d.Limit != 25 {
 		t.Fatalf("after the recovery = %+v, want the changed limit 25", d)
 	}
-	// A refreshed entry is no longer kept: it goes as any other.
-	*now = now.Add(3 * time.Minute)
-	_ = r.Send(context.Background(), "x@d")
-	r.mu.Lock()
-	_, still := r.cache["own@d"]
-	r.mu.Unlock()
-	if still {
-		t.Fatal("a refreshed entry outlived three ttl")
+}
+
+// A good answer is not removed by time (reviewer, 2026-12-24): a mailbox
+// seen once, ten ttl ago, keeps its own limit, or stays outside the limits,
+// while the database fails.
+func TestGoodAnswerOutlivesTheSweep(t *testing.T) {
+	r, _, now := failingAfterAnswers(t)
+	*now = now.Add(10 * time.Minute)
+	_ = r.Send(context.Background(), "other@d") // a sweep runs
+	*now = now.Add(time.Minute)
+	_ = r.Send(context.Background(), "other2@d") // and another
+	if d := r.Send(context.Background(), "own@d"); d.Limit != 10 || d.Level != LevelMailbox {
+		t.Errorf("own limit ten ttl later, database down = %+v, want 10", d)
+	}
+	if d := r.Send(context.Background(), "off@d"); d.Enabled {
+		t.Errorf("limits_enabled 0 ten ttl later, database down = %+v, want outside the limits", d)
 	}
 }
 
