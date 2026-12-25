@@ -188,6 +188,9 @@ jobs:
       - name: Stand Secrets script against a fake kubectl
         run: bash hack/stand/secrets_test.sh
 
+      - name: Stand relay-mx probe against a fake kubectl
+        run: bash hack/stand/mx-probe_test.sh
+
   record:
     name: Record the checked tree
     needs: [lint, test, image]
