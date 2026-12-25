@@ -54,8 +54,8 @@ Redis keeps the counters and nothing else happens there. policyd names the
 keys, compares with the limit and sets the lifetime of the window. No Lua
 scripts, no Redis functions, no `MULTI` with conditions, no comparison on
 the Redis side: plain commands only (`GET`, `SET` with `NX` and a lifetime,
-`INCRBY`, `DECRBY`, `PTTL`, `PEXPIRE`, `DEL`), sent one by one or in a plain
-pipeline.
+`INCRBY`, `DECRBY`, `PTTL`, `PEXPIRE`, `EXISTS`, `DEL`), sent one by one or
+in a plain pipeline.
 
 ## Documentation
 
