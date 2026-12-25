@@ -34,6 +34,8 @@ const (
 	resultExempt = "exempt"
 	// resultUnlimited: the limit that applies is 0, no limit; not counted.
 	resultUnlimited = "unlimited"
+	// resultBlocked: the mailbox may not send (policyd_send_blocked).
+	resultBlocked = "blocked"
 )
 
 // decision is what one request found, for its log line.
@@ -120,7 +122,7 @@ func (h *Handler) Handle(ctx context.Context, req policy.Request, cs *connState)
 // it, Debug for every other result.
 func (h *Handler) logDecision(ctx context.Context, req policy.Request, direction, state, result string, rec *decision) {
 	level := slog.LevelDebug
-	if result == resultRefused {
+	if result == resultRefused || result == resultBlocked {
 		level = slog.LevelInfo
 	}
 	if !h.log.Enabled(ctx, level) {
@@ -173,6 +175,12 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		return dunno, resultError
 	}
 	rec.mailbox = mailbox
+	// The block comes from the cached row before anything else: no Redis call,
+	// and it wins over policyd_enabled = 0.
+	d := h.sendLimit(ctx, mailbox, req["instance"])
+	if d.Blocked {
+		return h.cfg.SendBlockedAction, resultBlocked
+	}
 	var n int64
 	if state == "END-OF-MESSAGE" {
 		var perr error
@@ -182,7 +190,6 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 			return dunno, resultError
 		}
 	}
-	d := h.sendLimit(ctx, mailbox, req["instance"])
 	if !d.Enabled {
 		return dunno, resultExempt
 	}

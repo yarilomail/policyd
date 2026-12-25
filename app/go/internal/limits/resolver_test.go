@@ -295,3 +295,28 @@ func TestWaiterThatCannotWait(t *testing.T) {
 	close(block)
 	wg.Wait()
 }
+
+// A block and its removal take effect within sql_cache_ttl; while the
+// database does not answer, the last known row keeps the mailbox blocked.
+func TestBlockFollowsTheCachedRow(t *testing.T) {
+	src := &fakeSource{rows: map[string]Row{"b@d": {Enabled: set(1)}}}
+	r := NewResolver(src, 300, 1000, time.Minute)
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	r.c.now = func() time.Time { return now }
+	step := func(name string, d time.Duration, rows map[string]Row, err error, want bool) {
+		t.Helper()
+		now = now.Add(d)
+		src.set(rows, err)
+		if got := r.Send(context.Background(), "b@d").Blocked; got != want {
+			t.Fatalf("%s: blocked %v, want %v", name, got, want)
+		}
+	}
+	blocked := map[string]Row{"b@d": {Enabled: set(1), SendBlocked: set(1)}}
+	open := map[string]Row{"b@d": {Enabled: set(1)}}
+	step("first answer", 0, open, nil, false)
+	step("blocked inside the ttl", 30*time.Second, blocked, nil, false)
+	step("blocked after the ttl", 30*time.Second, blocked, nil, true)
+	step("database down", time.Minute, nil, errors.New("down"), true)
+	step("still down", 3*time.Minute, nil, errors.New("down"), true)
+	step("unblocked, back", time.Minute, open, nil, false)
+}

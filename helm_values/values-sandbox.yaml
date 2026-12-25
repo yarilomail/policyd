@@ -43,7 +43,8 @@ config:
     (SELECT send_limit FROM policyd_limits WHERE name = %s) AS policyd_send_mailbox,
     (SELECT receive_limit FROM policyd_limits WHERE name = %s) AS policyd_receive_mailbox,
     (SELECT send_limit FROM policyd_limits WHERE name = CONCAT('@', %d)) AS policyd_send_domain,
-    (SELECT receive_limit FROM policyd_limits WHERE name = CONCAT('@', %d)) AS policyd_receive_domain
+    (SELECT receive_limit FROM policyd_limits WHERE name = CONCAT('@', %d)) AS policyd_receive_domain,
+    (SELECT send_blocked FROM policyd_limits WHERE name = %s) AS policyd_send_blocked
   # The alias query of relay-mx, from yarilomail/yarilo-postfix
   # docker/postfix/scripts/common.sh (9093c51), with the same order: the row
   # of the address, else the @domain row. policyd binds %s and %d as

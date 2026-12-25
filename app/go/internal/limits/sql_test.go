@@ -63,6 +63,8 @@ type testDB struct {
 	driver string
 	db     *sql.DB
 	query  Query
+	text   string // the query before ParseQuery
+	lim    string // the name of the limits table
 	exec   func(string, ...any)
 }
 
@@ -126,7 +128,7 @@ func openTestDB(t *testing.T, driver, dsn string) testDB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	td := testDB{driver: driver, db: db, query: q, exec: exec}
+	td := testDB{driver: driver, db: db, query: q, text: text, lim: lim, exec: exec}
 	exec("INSERT INTO "+mb+" (username, limits_enabled) VALUES (?, 1), (?, 1), (?, 0), (?, 1)",
 		"own@a.test", "dom@a.test", "off@a.test", "zero@a.test")
 	exec("INSERT INTO "+lim+" (name, send_limit, receive_limit) VALUES (?, 50, NULL), (?, 200, 900), (?, 0, NULL)",
@@ -226,5 +228,41 @@ func TestBusyPoolWaitsAtMostTheTimeout(t *testing.T) {
 	_ = held.Close()
 	if d := r.Send(context.Background(), "own@a.test"); d.Err != nil || d.Limit != 50 {
 		t.Fatalf("free pool = %+v, want the mailbox limit 50", d)
+	}
+}
+
+// policyd_send_blocked is optional: the query without it works and blocks
+// nobody; with it, NULL and 0 block nobody and any other number blocks.
+func TestSendBlockedColumnOnEachDatabase(t *testing.T) {
+	for _, td := range testDBs(t) {
+		td.exec("ALTER TABLE " + td.lim + " ADD COLUMN send_blocked INT NULL")
+		td.exec("INSERT INTO "+td.lim+" (name, send_limit, send_blocked) VALUES (?, 50, 1), (?, 50, -1), (?, 50, 0), (?, 50, NULL)",
+			"one@a.test", "minus@a.test", "unblocked@a.test", "null@a.test")
+		with, err := ParseQuery(td.driver, td.text+", (SELECT send_blocked FROM "+td.lim+" WHERE name = %s) AS policyd_send_blocked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name    string
+			q       Query
+			addr    string
+			blocked bool
+		}{
+			{"without the column", td.query, "one@a.test", false},
+			{"1", with, "one@a.test", true},
+			{"-1", with, "minus@a.test", true},
+			{"0", with, "unblocked@a.test", false},
+			{"NULL", with, "null@a.test", false},
+			{"no row", with, "x@b.test", false},
+		} {
+			r := NewResolver(NewSQL(td.db, tc.q, 5*time.Second), 300, 1000, 0)
+			d := r.Send(context.Background(), tc.addr)
+			if d.Err != nil || d.Blocked != tc.blocked {
+				t.Errorf("%s %s: %+v, want blocked %v", td.driver, tc.name, d, tc.blocked)
+			}
+			if rd := r.Receive(context.Background(), tc.addr); rd.Blocked {
+				t.Errorf("%s %s: receive is blocked: %+v", td.driver, tc.name, rd)
+			}
+		}
 	}
 }

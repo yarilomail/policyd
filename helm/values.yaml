@@ -72,6 +72,8 @@ config:
   on_redis_error: dunno
   defer_action: "451 4.3.0 Rate limit service unavailable"
   send_refused_action: "450 4.7.1 Sending limit reached, try again later"
+  # The answer to a mailbox with policyd_send_blocked set; 4xx or 5xx.
+  send_blocked_action: "554 5.7.1 Sending is disabled for this mailbox, contact the administrator"
   receive_refused_action: "450 4.7.1 Receiving limit reached, try again later"
   request_max_bytes: 65536
   request_max_attributes: 100
@@ -90,8 +92,9 @@ config:
   # global limit for every mailbox. The DSN comes from sql.dsnSecret only.
   sql_driver: ""                 # mysql, postgres or sqlite
   # One row with policyd_enabled, policyd_send_mailbox, policyd_receive_mailbox,
-  # policyd_send_domain, policyd_receive_domain; %s is the address, %d its
-  # domain, both bound as parameters.
+  # policyd_send_domain, policyd_receive_domain, and optionally
+  # policyd_send_blocked (not 0: the mailbox may not send); %s is the
+  # address, %d its domain, both bound as parameters.
   limits_sql_query: ""
   sql_timeout: 2s
   # Each address costs at most one query in this time; 0 turns the cache off.
