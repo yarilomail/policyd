@@ -1,0 +1,8 @@
+## The keys a real install must set, and nothing else: the chart lints and
+## renders with every other default as released (hack/ci/chart-defaults.sh).
+config:
+  redis_addr: redis://redis.example:6379/0
+admin:
+  tls:
+    serverName: yarilo-internal
+    caSecretName: yarilo-internal-ca
