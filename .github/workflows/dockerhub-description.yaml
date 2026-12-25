@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "README.md"
+      - ".github/workflows/dockerhub-description.yaml"
   workflow_dispatch:
 
 env:
@@ -28,3 +29,5 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: 0kaba0/policyd
           readme-filepath: README.md
+          # At most 100 characters; the same text in ci.yaml and dockerhub-description.yaml.
+          short-description: "Postfix policy service: send and receive limits per mailbox, in a 60m window from its first message"
