@@ -8,13 +8,42 @@ configuration; the counters are in Redis.
 
 Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org](https://yarilomail.org)
 
-[![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
+[![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![Container](https://img.shields.io/badge/ghcr.io-policyd-blue?logo=github)](https://github.com/yarilomail/policyd/pkgs/container/policyd) [![Docker Hub](https://img.shields.io/docker/pulls/0kaba0/policyd?logo=docker&logoColor=white)](https://hub.docker.com/r/0kaba0/policyd) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
 
 Status: the sending and the receiving limit. policyd counts the recipients
 each mailbox sends to, and the messages each mailbox receives, in one
 window. The limit of a mailbox comes from the user database: the mailbox
 limit, else the domain limit, else the global `send_limit` or
 `receive_limit`. The admin port serves `yarctl policyd`.
+
+## Install
+
+Install the published chart. Do not install from a clone of this
+repository. The chart is in the GitHub container registry and has a cosign
+signature:
+
+```sh
+helm upgrade --install policyd oci://ghcr.io/yarilomail/charts/policyd --version 0.1.0 -n mail -f values.yaml
+```
+
+Your `values.yaml` must set these keys:
+
+- `config.redis_addr`;
+- `admin.tls.serverName`;
+- one source of the admin certificate: `admin.tls.secretName`,
+  `admin.tls.certManager` or `admin.tls.caSecretName`.
+
+[`hack/ci/lint-values.yaml`](hack/ci/lint-values.yaml) is an example that
+sets only these keys. All other keys have their defaults. The image is
+`docker.io/0kaba0/policyd`, with the tag of the chart version.
+
+To verify the signature of the chart:
+
+```sh
+cosign verify ghcr.io/yarilomail/charts/policyd:0.1.0 \
+  --certificate-identity https://github.com/yarilomail/policyd/.github/workflows/ci.yaml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
 
 ## Postfix configuration
 
