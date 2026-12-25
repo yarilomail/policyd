@@ -49,11 +49,15 @@ admin:
 # ports above override listen and metrics_listen.
 config:
   metrics_read_header_timeout: 10s
-  # Recipients each mailbox sends to in one clock hour; 0 is no limit.
+  # Recipients each mailbox sends to in one window; 0 is no limit.
   send_limit: 300
-  # Messages each mailbox receives in one clock hour, counted at RCPT on the
+  # Messages each mailbox receives in one window, counted at RCPT on the
   # mailbox the recipient resolves to; 0 is no limit.
   receive_limit: 1000
+  # The length of the window; above 0. The first message of a mailbox in a
+  # direction opens the window. The window ends limit_window later, and the
+  # next message then opens a new one. The time of day has no effect.
+  limit_window: 60m
   key_prefix: "yarilo:policyd:"
   redis_addr: ""                 # redis://host:port/db; required; no user or password here (redis_password)
   sentinel_addrs: []

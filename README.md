@@ -2,13 +2,17 @@
 
 Postfix policy service in Go for yarilo. It limits the number of recipients
 that a mailbox sends to, and the number of messages that a mailbox receives,
-in one clock hour. Limits for mailboxes and domains come from the user
-database; a global limit comes from the configuration; the counters are in
-Redis.
+in one window of `limit_window` (default `60m`). Limits for mailboxes and
+domains come from the user database; a global limit comes from the
+configuration; the counters are in Redis.
+
+Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org](https://yarilomail.org)
+
+[![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
 
 Status: the sending and the receiving limit. policyd counts the recipients
-each mailbox sends to, and the messages each mailbox receives, in one clock
-hour. The limit of a mailbox comes from the user database: the mailbox
+each mailbox sends to, and the messages each mailbox receives, in one
+window. The limit of a mailbox comes from the user database: the mailbox
 limit, else the domain limit, else the global `send_limit` or
 `receive_limit`. The admin port serves `yarctl policyd`.
 
@@ -30,7 +34,13 @@ smtpd_recipient_restrictions = ... reject_unlisted_recipient,
     default_action=DUNNO, policy_context=receive }
 ```
 
-At RCPT policyd refuses a recipient when the limit of the hour is already
+The first message of a mailbox in a direction opens a window of
+`limit_window`. The counter is a Redis key with the lifetime of the window.
+The next messages only increase it. When the key expires, the window ends,
+and the next message opens a new window from zero. The time of day has no
+effect: a mailbox cannot send the limit at 10:59 and again at 11:00.
+
+At RCPT policyd refuses a recipient when the limit of the window is already
 reached. At the end of the message it adds `recipient_count` and refuses the
 whole message when the total goes over the limit. A refusal is
 `send_refused_action` (`450 4.7.1 ...`): the client can try again later.
@@ -74,18 +84,14 @@ limit. `policyd_enabled` = 0 puts the mailbox outside the limits. Use a
 database user that can only read. policyd starts without a database
 connection.
 
-Licensed under **AGPLv3**, see [LICENSE](LICENSE). **Website:** [yarilomail.org](https://yarilomail.org)
-
-[![CI](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml/badge.svg?branch=develop)](https://github.com/yarilomail/policyd/actions/workflows/ci.yaml) [![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](app/go/go.mod) [![License: AGPL v3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
-
 ## Admin port
 
 `admin_listen` (default `:12342`) serves `yarctl policyd` over HTTPS:
 
 | Route | Answer |
 |:--|:--|
-| `GET /api/policyd/status?user=A` | both directions of `A` for the current clock hour: the mailbox, domain and global limits, the level that applies, used, left, state, the end of the hour; for receiving also the key `A` counts on after the aliases |
-| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current hour of each direction named, and only that key |
+| `GET /api/policyd/status?user=A` | both directions of `A` for their current windows: the mailbox, domain and global limits, the level that applies, used, left, state, `window_end` (now plus the remaining lifetime of the counter; `null` when no window is open) and `free_at` (the same time, when the state is `limited`); for receiving also the key `A` counts on after the aliases |
+| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named and the flag of its first refusal; the next message opens a new window |
 | `GET /api/policyd/stats` | the counters of this pod since its start |
 
 The port does not start without TLS. It needs `admin_tls_cert`,

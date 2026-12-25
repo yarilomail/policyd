@@ -55,12 +55,15 @@ type Config struct {
 	AdminTLSRoles          []string `yaml:"admin_tls_roles"`
 	AdminReadHeaderTimeout Duration `yaml:"admin_read_header_timeout"`
 
-	// SendLimit is the global sending limit: recipients for each clock hour.
+	// SendLimit is the global sending limit: recipients in one window.
 	// 0 is no limit.
 	SendLimit int64 `yaml:"send_limit"`
-	// ReceiveLimit is the global receiving limit: messages for each clock
-	// hour, counted on the mailbox of the recipient. 0 is no limit.
+	// ReceiveLimit is the global receiving limit: messages in one window,
+	// counted on the mailbox of the recipient. 0 is no limit.
 	ReceiveLimit int64 `yaml:"receive_limit"`
+	// LimitWindow is the length of the window: it starts at the first
+	// message of a mailbox in a direction and ends LimitWindow later.
+	LimitWindow Duration `yaml:"limit_window"`
 
 	KeyPrefix        string   `yaml:"key_prefix"`
 	RedisAddr        string   `yaml:"redis_addr"`
@@ -112,6 +115,7 @@ func Defaults() Config {
 		AdminReadHeaderTimeout:   Duration(10 * time.Second),
 		SendLimit:                300,
 		ReceiveLimit:             1000,
+		LimitWindow:              Duration(60 * time.Minute),
 		KeyPrefix:                "yarilo:policyd:",
 		RedisOpTimeout:           Duration(2 * time.Second),
 		OnRedisError:             "dunno",
@@ -239,6 +243,9 @@ func (c Config) Check() error {
 	}
 	if c.RedisOpTimeout <= 0 {
 		add("redis_op_timeout must be above 0")
+	}
+	if c.LimitWindow <= 0 {
+		add("limit_window must be above 0")
 	}
 	switch c.OnRedisError {
 	case "dunno", "defer":

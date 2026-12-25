@@ -2,6 +2,8 @@ package counter
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -42,9 +44,50 @@ func fixed(t time.Time) Clock { return func() time.Time { return t } }
 
 var at1030 = time.Date(2026, 12, 24, 10, 30, 0, 0, time.UTC)
 
+// hour is the window of most tests; the tests that wait for the end of a
+// window use short.
+const (
+	hour  = time.Hour
+	short = 300 * time.Millisecond
+)
+
+// newC is a send Counter with window w on the clock now.
+func newC(rdb redis.UniversalClient, p string, w time.Duration, now Clock) *Counter {
+	return New(rdb, p, "send", w, 2*time.Second).WithClock(now)
+}
+
+// splitHook sends the commands of a pipeline one by one and calls between
+// once, after the command whose name is after: it puts a step of another
+// client between two commands of one pipeline.
+type splitHook struct {
+	after   string
+	between func()
+	done    bool
+}
+
+func (h *splitHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *splitHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return next
+}
+func (h *splitHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		var first error
+		for _, c := range cmds {
+			if err := next(ctx, []redis.Cmder{c}); err != nil && first == nil {
+				first = err
+			}
+			if !h.done && c.Name() == h.after {
+				h.done = true
+				h.between()
+			}
+		}
+		return first
+	}
+}
+
 func TestAddUpToTheLimit(t *testing.T) {
 	rdb := testRedis(t)
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(at1030))
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
 	ctx := context.Background()
 	for i := 1; i <= 3; i++ {
 		r, err := c.Add(ctx, "a@x", 1, 3)
@@ -61,26 +104,34 @@ func TestAddUpToTheLimit(t *testing.T) {
 		t.Fatalf("5th add = %+v; want refused, not the first refusal", r)
 	}
 	// A message that does not fit as a whole is refused as a whole.
-	c2 := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(at1030))
+	c2 := newC(rdb, prefix(t), hour, fixed(at1030))
 	if r, _ := c2.Add(ctx, "b@x", 2, 3); !r.Allowed {
 		t.Fatalf("2 of 3 = %+v", r)
 	}
 	if r, _ := c2.Add(ctx, "b@x", 2, 3); r.Allowed || r.Used != 2 {
 		t.Fatalf("2 more of 3 = %+v; want refused with used 2", r)
 	}
-	if got, _ := rdb.Get(ctx, c2.hourOf("b@x", at1030).count).Int64(); got != 2 {
+	if got, _ := rdb.Get(ctx, c2.keysOf("b@x").count).Int64(); got != 2 {
 		t.Fatalf("stored count after a refusal = %d, want 2", got)
+	}
+}
+
+// The key names no hour: the mailbox and the direction only.
+func TestKeyHasNoHour(t *testing.T) {
+	c := New(nil, "p:", "receive", hour, time.Second)
+	if k := c.keysOf("a@x"); k.count != "p:receive:a@x" || k.logged != "p:logged:receive:a@x" {
+		t.Fatalf("keys = %+v", k)
 	}
 }
 
 func TestCheckReadsWithoutWriting(t *testing.T) {
 	rdb := testRedis(t)
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(at1030))
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
 	ctx := context.Background()
-	if r, err := c.Check(ctx, "a@x", 2); err != nil || !r.Allowed || r.Used != 0 {
-		t.Fatalf("check of an empty hour = %+v, %v", r, err)
+	if r, err := c.Check(ctx, "a@x", 2); err != nil || !r.Allowed || r.Used != 0 || !r.WindowEnd.IsZero() {
+		t.Fatalf("check with no window = %+v, %v; want allowed, used 0, no window end", r, err)
 	}
-	if n, _ := rdb.Exists(ctx, c.hourOf("a@x", at1030).count).Result(); n != 0 {
+	if n, _ := rdb.Exists(ctx, c.keysOf("a@x").count).Result(); n != 0 {
 		t.Fatal("Check created the count key")
 	}
 	_, _ = c.Add(ctx, "a@x", 2, 2)
@@ -88,7 +139,7 @@ func TestCheckReadsWithoutWriting(t *testing.T) {
 	if err != nil || r.Allowed || r.Used != 2 || !r.FirstRefusal {
 		t.Fatalf("check at the limit = %+v, %v", r, err)
 	}
-	if got, _ := rdb.Get(ctx, c.hourOf("a@x", at1030).count).Int64(); got != 2 {
+	if got, _ := rdb.Get(ctx, c.keysOf("a@x").count).Int64(); got != 2 {
 		t.Fatalf("Check changed the count to %d", got)
 	}
 }
@@ -98,8 +149,8 @@ func TestTwoInstancesNeverAllowMoreThanTheLimit(t *testing.T) {
 	rdb1 := testRedis(t)
 	rdb2 := testRedis(t)
 	p := prefix(t)
-	a := New(rdb1, p, "send", 2*time.Second).WithClock(fixed(at1030))
-	b := New(rdb2, p, "send", 2*time.Second).WithClock(fixed(at1030))
+	a := newC(rdb1, p, hour, fixed(at1030))
+	b := newC(rdb2, p, hour, fixed(at1030))
 	const limit, requests = 100, 400
 	var allowed atomic.Int64
 	var wg sync.WaitGroup
@@ -122,7 +173,7 @@ func TestTwoInstancesNeverAllowMoreThanTheLimit(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	got, err := rdb1.Get(context.Background(), a.hourOf("a@x", at1030).count).Int64()
+	got, err := rdb1.Get(context.Background(), a.keysOf("a@x").count).Int64()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,39 +196,84 @@ func TestTwoInstancesNeverAllowMoreThanTheLimit(t *testing.T) {
 	}
 }
 
-func TestNewHourStartsAtZero(t *testing.T) {
+// The window starts at the first message and lasts the window: the 4th
+// message inside it is refused, wherever the clock hours fall. The clock
+// moves from 10:30 past 11:00 to 11:29; the window of one hour is still open.
+func TestFourthInsideTheWindowIsRefused(t *testing.T) {
 	rdb := testRedis(t)
-	now := time.Date(2026, 12, 24, 10, 59, 59, 0, time.UTC)
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(func() time.Time { return now })
 	ctx := context.Background()
+	now := at1030
+	c := newC(rdb, prefix(t), hour, func() time.Time { return now })
+	for i, at := range []time.Time{at1030, at1030.Add(15 * time.Minute), at1030.Add(40 * time.Minute)} {
+		now = at
+		if r, err := c.Add(ctx, "a@x", 1, 3); err != nil || !r.Allowed {
+			t.Fatalf("message %d at %s = %+v, %v", i+1, at.Format("15:04"), r, err)
+		}
+	}
+	now = at1030.Add(59 * time.Minute)
+	r, err := c.Add(ctx, "a@x", 1, 3)
+	if err != nil || r.Allowed || r.Used != 3 {
+		t.Fatalf("4th at 11:29 = %+v, %v; want refused, used 3", r, err)
+	}
+	// free again comes from the lifetime of the key, not from a clock hour.
+	d, _ := rdb.PTTL(ctx, c.keysOf("a@x").count).Result()
+	if want := now.Add(d); r.WindowEnd.Sub(want).Abs() > time.Second {
+		t.Fatalf("window end %v, want now + PTTL %v", r.WindowEnd, want)
+	}
+}
+
+// A clock hour changes nothing: the count made at 10:59:59 still applies
+// at 11:00:01.
+func TestClockHourChangesNothing(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 10, 59, 59, 0, time.UTC)
+	c := newC(rdb, prefix(t), hour, func() time.Time { return now })
 	if r, _ := c.Add(ctx, "a@x", 3, 3); !r.Allowed {
 		t.Fatalf("fill at 10:59:59 = %+v", r)
 	}
-	r, _ := c.Add(ctx, "a@x", 1, 3)
-	if r.Allowed || !r.HourEnd.Equal(time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)) {
-		t.Fatalf("at 10:59:59 = %+v; want refused, free at 11:00", r)
+	now = time.Date(2026, 12, 24, 11, 0, 1, 0, time.UTC)
+	r, err := c.Add(ctx, "a@x", 1, 3)
+	if err != nil || r.Allowed || r.Used != 3 {
+		t.Fatalf("at 11:00:01 = %+v, %v; want refused with used 3", r, err)
 	}
-	now = time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
-	r, _ = c.Add(ctx, "a@x", 1, 3)
-	if !r.Allowed || r.Used != 1 {
-		t.Fatalf("at 11:00:00 = %+v; want allowed with used 1", r)
+	if want := now.Add(hour); r.WindowEnd.Sub(want).Abs() > 2*time.Second {
+		t.Fatalf("window end %v, want about %v (one window after 10:59:59)", r.WindowEnd, want)
 	}
-	if k := c.hourOf("a@x", now).count; k[len(k)-10:] != "2026122411" {
-		t.Fatalf("key %q does not end in the hour 2026122411", k)
+}
+
+// After the end of the window the first message opens a new one.
+func TestNewWindowAfterTheEnd(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	c := New(rdb, prefix(t), "send", short, 2*time.Second)
+	if r, _ := c.Add(ctx, "a@x", 3, 3); !r.Allowed {
+		t.Fatalf("fill = %+v", r)
+	}
+	if r, _ := c.Add(ctx, "a@x", 1, 3); r.Allowed {
+		t.Fatalf("over the limit inside the window = %+v", r)
+	}
+	time.Sleep(short + 100*time.Millisecond)
+	r, err := c.Add(ctx, "a@x", 1, 3)
+	if err != nil || !r.Allowed || r.Used != 1 {
+		t.Fatalf("after the window = %+v, %v; want allowed with used 1", r, err)
+	}
+	if d, _ := rdb.PTTL(ctx, c.keysOf("a@x").count).Result(); d <= 0 || d > short {
+		t.Fatalf("PTTL of the new window = %v, want up to %v", d, short)
 	}
 }
 
 func TestEveryKeyHasALifetime(t *testing.T) {
 	rdb := testRedis(t)
 	ctx := context.Background()
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(at1030))
-	h := c.hourOf("a@x", at1030)
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
+	k := c.keysOf("a@x")
 	_, _ = c.Add(ctx, "a@x", 1, 1)
 	_, _ = c.Add(ctx, "a@x", 1, 1) // refused: DECRBY and the logged flag
-	for _, k := range []string{h.count, h.logged} {
-		d, err := rdb.PTTL(ctx, k).Result()
-		if err != nil || d <= 0 || d > 30*time.Minute {
-			t.Fatalf("PTTL %s = %v, %v; want the 30 minutes to 11:00", k, d, err)
+	for _, key := range []string{k.count, k.logged} {
+		d, err := rdb.PTTL(ctx, key).Result()
+		if err != nil || d <= hour-time.Minute || d > hour {
+			t.Fatalf("PTTL %s = %v, %v; want about one window", key, d, err)
 		}
 	}
 }
@@ -188,12 +284,12 @@ func TestEveryKeyHasALifetime(t *testing.T) {
 func TestPodStoppedBeforeIncrbyLeavesAnExpiringKey(t *testing.T) {
 	rdb := testRedis(t)
 	ctx := context.Background()
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(at1030))
-	h := c.hourOf("a@x", at1030)
-	if err := rdb.SetArgs(ctx, h.count, 0, redis.SetArgs{Mode: "NX", TTL: ttl(at1030, h.end)}).Err(); err != nil {
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
+	k := c.keysOf("a@x")
+	if err := rdb.SetArgs(ctx, k.count, 0, redis.SetArgs{Mode: "NX", TTL: hour}).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := rdb.PTTL(ctx, h.count).Result(); d <= 0 {
+	if d, _ := rdb.PTTL(ctx, k.count).Result(); d <= 0 {
 		t.Fatalf("PTTL after the half pipeline = %v, want a lifetime", d)
 	}
 	r, err := c.Add(ctx, "a@x", 1, 5)
@@ -202,98 +298,71 @@ func TestPodStoppedBeforeIncrbyLeavesAnExpiringKey(t *testing.T) {
 	}
 }
 
-// The key of the hour expired between INCRBY and DECRBY: DECRBY must not
-// make a key without a lifetime.
-func TestDecrbyAfterExpiryKeepsALifetime(t *testing.T) {
+// The key goes away between SET NX and INCRBY (it expired, or a reset
+// deleted it): INCRBY makes it again without a lifetime, and Add gives it
+// one.
+func TestKeyGoneBetweenSetAndIncrbyGetsALifetime(t *testing.T) {
 	rdb := testRedis(t)
+	other := testRedis(t)
 	ctx := context.Background()
-	now := at1030
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(func() time.Time { return now })
-	h := c.hourOf("a@x", at1030)
+	p := prefix(t)
+	key := p + "send:a@x"
+	rdb.AddHook(&splitHook{after: "set", between: func() { _ = other.Del(ctx, key).Err() }})
+	c := newC(rdb, p, hour, fixed(at1030))
+	r, err := c.Add(ctx, "a@x", 1, 5)
+	if err != nil || !r.Allowed || r.Used != 1 {
+		t.Fatalf("add = %+v, %v", r, err)
+	}
+	d, err := other.PTTL(ctx, key).Result()
+	if err != nil || d <= hour-time.Minute || d > hour {
+		t.Fatalf("PTTL = %v, %v; want one window, never no lifetime", d, err)
+	}
+	if r.WindowEnd.IsZero() {
+		t.Fatal("no window end for a key that has one")
+	}
+}
+
+// The key expired between INCRBY and DECRBY: DECRBY makes a key that holds
+// -1. It must not stay, with or without a lifetime: after the refusal there
+// is no counter, and the next message opens a window from zero.
+func TestDecrbyAfterExpiryLeavesNoKey(t *testing.T) {
+	rdb := testRedis(t)
+	other := testRedis(t)
+	ctx := context.Background()
+	p := prefix(t)
+	key := p + "send:a@x"
+	c := newC(rdb, p, hour, fixed(at1030))
 	_, _ = c.Add(ctx, "a@x", 1, 1)
-	// The next Add reads the clock twice: before INCRBY and before DECRBY.
-	// Between them the key goes away, as at the end of its life.
-	calls := 0
-	c.WithClock(func() time.Time {
-		calls++
-		if calls == 2 {
-			_ = rdb.Del(ctx, h.count).Err()
-		}
-		return now
-	})
+	rdb.AddHook(&splitHook{after: "pttl", between: func() { _ = other.Del(ctx, key).Err() }})
 	r, err := c.Add(ctx, "a@x", 1, 1)
 	if err != nil || r.Allowed {
 		t.Fatalf("add over the limit = %+v, %v", r, err)
 	}
-	d, err := rdb.PTTL(ctx, h.count).Result()
-	if err != nil || d <= 0 {
-		t.Fatalf("PTTL after DECRBY on an expired key = %v, %v; want a lifetime", d, err)
+	if n, err := other.Exists(ctx, key).Result(); err != nil || n != 0 {
+		t.Fatalf("after DECRBY on an expired key: key exists %d, %v; want no key", n, err)
+	}
+	r, err = c.Add(ctx, "a@x", 1, 1)
+	if err != nil || !r.Allowed || r.Used != 1 {
+		t.Fatalf("next message = %+v, %v; want a new window with used 1", r, err)
+	}
+	if d, _ := other.PTTL(ctx, key).Result(); d <= hour-time.Minute || d > hour {
+		t.Fatalf("PTTL of the new window = %v, want one window", d)
 	}
 }
 
-// The lifetime is relative to this pod's clock: a pod whose clock is far
-// from the Redis clock still writes keys that live to the end of its hour.
-func TestLifetimeDoesNotDependOnTheRedisClock(t *testing.T) {
+// The lifetime is the window, whatever the clock of the pod says: a pod
+// whose clock is years off still writes keys that live one window.
+func TestLifetimeDoesNotDependOnTheClock(t *testing.T) {
 	rdb := testRedis(t)
 	ctx := context.Background()
 	past := time.Date(2020, 1, 1, 10, 59, 0, 0, time.UTC)
-	c := New(rdb, prefix(t), "send", 2*time.Second).WithClock(fixed(past))
+	c := newC(rdb, prefix(t), hour, fixed(past))
 	if r, err := c.Add(ctx, "a@x", 1, 5); err != nil || !r.Allowed {
 		t.Fatalf("add = %+v, %v", r, err)
 	}
-	d, err := rdb.PTTL(ctx, c.hourOf("a@x", past).count).Result()
-	if err != nil || d <= 59*time.Second || d > time.Minute {
-		t.Fatalf("PTTL = %v, %v; want the one minute to 11:00 of the pod", d, err)
-	}
-}
-
-// Two pods whose clocks are 2 s apart send for one mailbox across 11:00, one
-// message each a second. Each addition lands in exactly one hour key, so
-// the sum of the two keys is what was sent: nothing is lost and nothing is
-// counted twice. The new hour differs from the true count only by what the
-// pods sent inside the 2 s of skew: the fast pod moves into it early, the
-// slow pod stays in the old one late.
-func TestClockSkewAtTheHourMovesCountsOnlyWithinTheSkew(t *testing.T) {
-	rdb := testRedis(t)
-	ctx := context.Background()
-	p := prefix(t)
-	const skew = 2 * time.Second
-	boundary := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
-	truth := boundary.Add(-4 * time.Second)
-	// The true time is between the two clocks: one pod is 1 s ahead, the other 1 s behind.
-	fast := New(rdb, p, "send", 2*time.Second).WithClock(func() time.Time { return truth.Add(skew / 2) })
-	slow := New(rdb, p, "send", 2*time.Second).WithClock(func() time.Time { return truth.Add(-skew / 2) })
-	var sent, trueNew, fastEarly, slowLate int64
-	for i := 0; i < 8; i++ { // 10:59:56 to 11:00:03 by the true clock
-		for _, c := range []*Counter{fast, slow} {
-			if r, err := c.Add(ctx, "a@x", 1, 1000); err != nil || !r.Allowed {
-				t.Fatalf("add = %+v, %v", r, err)
-			}
-			sent++
-		}
-		if !truth.Before(boundary) {
-			trueNew += 2
-		}
-		if truth.Before(boundary) && !truth.Add(skew/2).Before(boundary) {
-			fastEarly++
-		}
-		if !truth.Before(boundary) && truth.Add(-skew/2).Before(boundary) {
-			slowLate++
-		}
-		truth = truth.Add(time.Second)
-	}
-	old, _ := rdb.Get(ctx, p+"send:a@x:2026122410").Int64()
-	cur, _ := rdb.Get(ctx, p+"send:a@x:2026122411").Int64()
-	if old+cur != sent {
-		t.Fatalf("old %d + new %d = %d, sent %d: a count was lost or doubled", old, cur, old+cur, sent)
-	}
-	if cur != trueNew+fastEarly-slowLate {
-		t.Fatalf("new hour %d, want true %d + %d early (fast) - %d late (slow)", cur, trueNew, fastEarly, slowLate)
-	}
-	// One message a second for each pod: together they move at most what
-	// they send in the 2 s of skew.
-	if fastEarly == 0 || slowLate == 0 || fastEarly+slowLate > 2 {
-		t.Fatalf("moved %d early and %d late, more than the 2 s of skew allows", fastEarly, slowLate)
+	d, err := rdb.PTTL(ctx, c.keysOf("a@x").count).Result()
+	if err != nil || d <= hour-time.Minute || d > hour {
+		t.Fatalf("PTTL = %v, %v; want one window", d, err)
 	}
 }
 
@@ -303,7 +372,7 @@ func TestRedisDownIsAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = rdb.Close() }()
-	c := New(rdb, "test:", "send", 200*time.Millisecond)
+	c := New(rdb, "test:", "send", hour, 200*time.Millisecond)
 	if _, err := c.Add(context.Background(), "a@x", 1, 5); err == nil {
 		t.Fatal("Add with Redis down = nil error")
 	}
@@ -341,53 +410,49 @@ func TestClientOptions(t *testing.T) {
 	}
 }
 
-func TestTTLAtTheEndOfTheHour(t *testing.T) {
-	end := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
-	if d := ttl(end.Add(-time.Microsecond), end); d != time.Millisecond {
-		t.Fatalf("ttl a microsecond before the end = %v, want 1ms", d)
-	}
-	if d := ttl(end.Add(-time.Minute), end); d != time.Minute {
-		t.Fatalf("ttl a minute before the end = %v", d)
-	}
-}
-
-// Peek reads the count of the current hour and changes nothing; Reset
+// Peek reads the count of the current window and changes nothing; Reset
 // deletes that one key and nothing else.
 func TestPeekAndReset(t *testing.T) {
 	rdb := testRedis(t)
 	ctx := context.Background()
 	p := prefix(t)
-	now := time.Date(2026, 12, 24, 10, 30, 0, 0, time.UTC)
-	c := New(rdb, p, "send", 2*time.Second).WithClock(func() time.Time { return now })
-	if u, err := c.Peek(ctx, "a@b"); err != nil || u.Used != 0 || u.Key != p+"send:a@b:2026122410" || !u.HourEnd.Equal(now.Truncate(time.Hour).Add(time.Hour)) {
+	c := newC(rdb, p, hour, fixed(at1030))
+	if u, err := c.Peek(ctx, "a@b"); err != nil || u.Used != 0 || u.Key != p+"send:a@b" || !u.WindowEnd.IsZero() {
 		t.Fatalf("peek of nothing = %+v, %v", u, err)
 	}
 	if _, err := c.Add(ctx, "a@b", 3, 10); err != nil {
 		t.Fatal(err)
 	}
-	earlier := p + "send:a@b:2026122409"
-	_ = rdb.Set(ctx, earlier, 7, time.Hour).Err()
-	defer rdb.Del(ctx, earlier)
-	if u, _ := c.Peek(ctx, "a@b"); u.Used != 3 {
-		t.Fatalf("peek = %+v, want 3", u)
+	other := p + "receive:a@b"
+	_ = rdb.Set(ctx, other, 7, time.Hour).Err()
+	defer rdb.Del(ctx, other)
+	u, _ := c.Peek(ctx, "a@b")
+	if d, _ := rdb.PTTL(ctx, u.Key).Result(); u.Used != 3 || u.WindowEnd.Sub(at1030.Add(d)).Abs() > time.Second {
+		t.Fatalf("peek = %+v, want 3 and the end of the window from PTTL %v", u, d)
 	}
 	if u, _ := c.Peek(ctx, "a@b"); u.Used != 3 {
 		t.Fatalf("a second peek = %+v: peek must not change the count", u)
 	}
 	u, existed, err := c.Reset(ctx, "a@b")
-	if err != nil || !existed || u.Key != p+"send:a@b:2026122410" {
+	if err != nil || !existed || u.Key != p+"send:a@b" {
 		t.Fatalf("reset = %+v %v %v", u, existed, err)
 	}
 	if n, _ := rdb.Exists(ctx, u.Key).Result(); n != 0 {
-		t.Fatal("the key of the hour is still there")
+		t.Fatal("the key of the window is still there")
 	}
-	if v, _ := rdb.Get(ctx, earlier).Int(); v != 7 {
-		t.Fatalf("the earlier hour = %d, want 7 kept", v)
+	if v, _ := rdb.Get(ctx, other).Int(); v != 7 {
+		t.Fatalf("the other direction = %d, want 7 kept", v)
 	}
 	if _, existed, _ := c.Reset(ctx, "a@b"); existed {
 		t.Fatal("a second reset found a key")
 	}
-	down := New(redisDown(t), p, "send", 200*time.Millisecond)
+	if r, _ := c.Add(ctx, "a@b", 1, 10); !r.Allowed || r.Used != 1 {
+		t.Fatalf("add after reset = %+v; want a new window with used 1", r)
+	}
+	if _, _, err := c.Reset(ctx, "a@b"); err != nil {
+		t.Fatal(err)
+	}
+	down := New(redisDown(t), p, "send", hour, 200*time.Millisecond)
 	if _, err := down.Peek(ctx, "a@b"); err == nil {
 		t.Error("peek without Redis: no error")
 	}
@@ -404,4 +469,169 @@ func redisDown(t *testing.T) redis.UniversalClient {
 	}
 	t.Cleanup(func() { _ = rdb.Close() })
 	return rdb
+}
+
+// failHook answers the commands named in fail with an error instead of
+// sending them, one by one and in pipelines. With onKey set, only commands
+// on a key that has onKey in it fail. A pipeline answers with the first
+// error in the order of its commands, as go-redis does.
+type failHook struct {
+	fail  map[string]bool
+	onKey string
+}
+
+func (h *failHook) hit(c redis.Cmder) bool {
+	if !h.fail[c.Name()] {
+		return false
+	}
+	if h.onKey == "" {
+		return true
+	}
+	a := c.Args()
+	return len(a) > 1 && strings.Contains(fmt.Sprint(a[1]), h.onKey)
+}
+
+var errInjected = errors.New("injected")
+
+func (h *failHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *failHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, c redis.Cmder) error {
+		if h.hit(c) {
+			c.SetErr(errInjected)
+			return errInjected
+		}
+		return next(ctx, c)
+	}
+}
+func (h *failHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		var send []redis.Cmder
+		for _, c := range cmds {
+			if h.hit(c) {
+				c.SetErr(errInjected)
+				continue
+			}
+			send = append(send, c)
+		}
+		if len(send) > 0 {
+			_ = next(ctx, send)
+		}
+		for _, c := range cmds {
+			if err := c.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// Each Redis command that fails makes the call fail with the name of its
+// step; none is taken as a count. The setup puts the key in the state that
+// reaches the command: present, so SET NX answers nil first and the
+// pipeline error does not tell; without a lifetime; or not a number.
+func TestEachFailedCommandIsAnError(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(rdb redis.UniversalClient, key string) // before the hook
+		fail  []string
+		onKey string
+		call  string // add, add-over, check, check-over
+		want  string
+	}{
+		{name: "incrby after SET NX nil", setup: withTTL(1), fail: []string{"incrby"}, call: "add", want: "counter: incrby"},
+		{name: "pttl after SET NX nil", setup: withTTL(1), fail: []string{"pttl"}, call: "add", want: "counter: incrby"},
+		{name: "pexpire of a key without a lifetime", setup: noTTL(1), fail: []string{"pexpire"}, call: "add", want: "counter: incrby"},
+		{name: "decrby over the limit", setup: withTTL(1), fail: []string{"decrby"}, call: "add-over", want: "counter: decrby"},
+		{name: "logged flag at add", setup: withTTL(1), fail: []string{"set"}, onKey: ":logged:", call: "add-over", want: "counter: set nx"},
+		{name: "logged flag at check", setup: withTTL(1), fail: []string{"set"}, onKey: ":logged:", call: "check-over", want: "counter: set nx"},
+		{name: "get of a value that is not a number", setup: func(rdb redis.UniversalClient, key string) {
+			_ = rdb.Set(ctx, key, "x", hour).Err()
+		}, call: "check", want: "counter: get"},
+		{name: "pttl after GET nil", fail: []string{"pttl"}, call: "check", want: "counter: pttl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb := testRedis(t)
+			p := prefix(t)
+			c := newC(rdb, p, hour, fixed(at1030))
+			key := c.keysOf("a@x").count
+			if tc.setup != nil {
+				tc.setup(rdb, key)
+			}
+			defer rdb.Del(ctx, key, c.keysOf("a@x").logged)
+			fh := &failHook{fail: map[string]bool{}, onKey: tc.onKey}
+			for _, n := range tc.fail {
+				fh.fail[n] = true
+			}
+			rdb.AddHook(fh)
+			var err error
+			switch tc.call {
+			case "add":
+				_, err = c.Add(ctx, "a@x", 1, 10)
+			case "add-over":
+				_, err = c.Add(ctx, "a@x", 1, 1)
+			case "check":
+				_, err = c.Check(ctx, "a@x", 10)
+			case "check-over":
+				_, err = c.Check(ctx, "a@x", 1)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, errInjected) && tc.fail != nil {
+				t.Fatalf("err = %v, want %q from the injected failure", err, tc.want)
+			}
+		})
+	}
+}
+
+// The key went away before DECRBY and the DEL of the key DECRBY made fails:
+// an error, not a count.
+func TestDeleteOfTheNegativeKeyFails(t *testing.T) {
+	rdb := testRedis(t)
+	other := testRedis(t)
+	ctx := context.Background()
+	p := prefix(t)
+	key := p + "send:a@x"
+	c := newC(rdb, p, hour, fixed(at1030))
+	_, _ = c.Add(ctx, "a@x", 1, 1)
+	defer other.Del(ctx, key)
+	rdb.AddHook(&splitHook{after: "pttl", between: func() { _ = other.Del(ctx, key).Err() }})
+	rdb.AddHook(&failHook{fail: map[string]bool{"del": true}})
+	if _, err := c.Add(ctx, "a@x", 1, 1); err == nil || !strings.Contains(err.Error(), "counter: decrby") {
+		t.Fatalf("err = %v, want counter: decrby", err)
+	}
+}
+
+func withTTL(v int64) func(redis.UniversalClient, string) {
+	return func(rdb redis.UniversalClient, key string) { _ = rdb.Set(context.Background(), key, v, hour).Err() }
+}
+
+func noTTL(v int64) func(redis.UniversalClient, string) {
+	return func(rdb redis.UniversalClient, key string) { _ = rdb.Set(context.Background(), key, v, 0).Err() }
+}
+
+// A reset deletes the flag of the first refusal with the count: after it,
+// the mailbox reaches the limit again and that refusal is the first one
+// again, logged at INFO.
+func TestResetClearsTheFirstRefusal(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
+	k := c.keysOf("a@x")
+	_, _ = c.Add(ctx, "a@x", 1, 1)
+	if r, _ := c.Add(ctx, "a@x", 1, 1); r.Allowed || !r.FirstRefusal {
+		t.Fatalf("first refusal = %+v", r)
+	}
+	if _, existed, err := c.Reset(ctx, "a@x"); err != nil || !existed {
+		t.Fatalf("reset = %v, %v", existed, err)
+	}
+	if n, _ := rdb.Exists(ctx, k.count, k.logged).Result(); n != 0 {
+		t.Fatalf("after reset %d of the count and the flag are left, want none", n)
+	}
+	_, _ = c.Add(ctx, "a@x", 1, 1)
+	r, err := c.Add(ctx, "a@x", 1, 1)
+	if err != nil || r.Allowed || !r.FirstRefusal {
+		t.Fatalf("refusal after reset = %+v, %v; want refused and the first refusal", r, err)
+	}
+	if r, _ := c.Check(ctx, "a@x", 1); r.FirstRefusal {
+		t.Fatalf("a later refusal = %+v; want not the first", r)
+	}
 }

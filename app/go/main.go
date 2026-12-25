@@ -1,5 +1,5 @@
 // yarilo-policyd is a Postfix policy service that limits the mail a mailbox
-// sends and receives in one clock hour.
+// sends and receives in one window of limit_window.
 package main
 
 import (
@@ -97,8 +97,8 @@ func run(args []string, out io.Writer) error {
 	if aliasSrc != nil {
 		aliases = limits.NewAliases(aliasSrc, cfg.AliasMaxHops, cfg.SQLCacheTTL.D(), func(err error) { h.SQLError("alias_sql_query", err) })
 	}
-	h = server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.RedisOpTimeout.D()),
-		counter.New(rdb, cfg.KeyPrefix, "receive", cfg.RedisOpTimeout.D()),
+	h = server.NewHandler(cfg, counter.New(rdb, cfg.KeyPrefix, "send", cfg.LimitWindow.D(), cfg.RedisOpTimeout.D()),
+		counter.New(rdb, cfg.KeyPrefix, "receive", cfg.LimitWindow.D(), cfg.RedisOpTimeout.D()),
 		limits.NewResolver(src, cfg.SendLimit, cfg.ReceiveLimit, cfg.SQLCacheTTL.D()), aliases, m, log)
 	srv := server.New(cfg, h, m, log)
 
