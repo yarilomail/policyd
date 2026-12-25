@@ -47,9 +47,12 @@ config:
   # of the address, else the @domain row. policyd binds %s and %d as
   # parameters, so the quotes around them go.
   alias_sql_query: >-
-    SELECT goto FROM alias WHERE address = %s AND active = 1
-    UNION ALL SELECT goto FROM alias WHERE address = CONCAT('@', %d) AND active = 1
-    AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = 1)
+    SELECT goto FROM alias WHERE address = %s AND active = '1'
+    UNION ALL SELECT username FROM mailbox WHERE username = %s AND active = '1'
+    AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = '1')
+    UNION ALL SELECT goto FROM alias WHERE address = CONCAT('@', %d) AND active = '1'
+    AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = '1')
+    AND NOT EXISTS (SELECT 1 FROM mailbox WHERE username = %s AND active = '1')
   # relay-mx sets no recipient_delimiter (the same repository).
   recipient_delimiter: ""
 
