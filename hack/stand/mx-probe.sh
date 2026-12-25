@@ -22,6 +22,8 @@
 #   3  the transcript does not start with the 220 greeting
 #   4  RCPT TO got 250, but the letter was not taken: the reply after the
 #      message is not 250, or there is none
+#   5  the pod did not end in PROBE_POD_WAIT seconds (default 180), or its
+#      log could not be read
 # No password or Secret is used.
 #
 # The pod talks to relay-mx as a client that waits: it sends each command
@@ -30,9 +32,9 @@
 # wait for one reply is PROBE_REPLY_WAIT seconds (default 30), above the 10 s
 # of the policy hook.
 #
-# kubectl run -i attaches to the pod after it starts, and output written
-# before that is lost. So the pod writes the replies to a file and prints the
-# file at the end, when kubectl is attached.
+# The script does not attach to the pod: a pod that ends before kubectl
+# attaches loses its output. It starts the pod, waits until the pod ends,
+# reads its log and deletes it. The pod is deleted also when a step fails.
 set -euo pipefail
 
 rcpt=${1:?recipient}
@@ -43,6 +45,8 @@ case "$rcpt" in *@*) ;; *) echo "recipient needs a domain" >&2; exit 2 ;; esac
 case "$rcpt$marker" in *[!A-Za-z0-9@._-]*) echo "only A-Z a-z 0-9 @ . _ - in recipient and marker" >&2; exit 2 ;; esac
 wait_s=${PROBE_REPLY_WAIT:-30}
 case "$wait_s" in ''|*[!0-9]*|0) echo "PROBE_REPLY_WAIT must be a whole number of seconds above 0" >&2; exit 2 ;; esac
+pod_wait=${PROBE_POD_WAIT:-180}
+case "$pod_wait" in ''|*[!0-9]*|0) echo "PROBE_POD_WAIT must be a whole number of seconds above 0" >&2; exit 2 ;; esac
 
 ns=${PROBE_NS:-yarilo-sb}
 host=${MX_HOST:-relay-mx.yarilo-relay}
@@ -94,11 +98,30 @@ wait
 cat "$d/replies"
 '
 
-out=$(kubectl -n "$ns" run "$pod" --rm -i --restart=Never --quiet \
+# shellcheck disable=SC2329 # called by the trap
+cleanup() { kubectl -n "$ns" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+kubectl -n "$ns" run "$pod" --restart=Never --quiet \
 	--labels=job-name=smoketest --image="$image" \
 	--env="HOST=$host" --env="PORT=$port" --env="WAIT=$wait_s" \
 	--env="FROM=$from" --env="RCPT=$rcpt" --env="MARKER=$marker" \
-	--command -- sh -c "$script" </dev/null) || true
+	--command -- sh -c "$script" </dev/null >/dev/null
+
+# Wait for the pod to end: Succeeded or Failed.
+phase=
+for _ in $(seq "$pod_wait"); do
+	phase=$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.status.phase}' </dev/null 2>/dev/null || true)
+	case "$phase" in Succeeded|Failed) break ;; esac
+	sleep 1
+done
+case "$phase" in
+Succeeded|Failed) ;;
+*) echo "marker=$marker rcpt_reply=none: pod $pod did not end in ${pod_wait}s (phase ${phase:-unknown})"; exit 5 ;;
+esac
+if ! out=$(kubectl -n "$ns" logs "$pod" </dev/null 2>/dev/null); then
+	echo "marker=$marker rcpt_reply=none: the log of pod $pod could not be read"; exit 5
+fi
 printf '%s\n' "$out" | tr -d '\r'
 
 # Final reply lines in order: greeting, EHLO, MAIL, RCPT, DATA, after the
