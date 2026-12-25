@@ -13,20 +13,45 @@ want() {
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/pod"
-# The fake kubectl logs its arguments, puts each --env into the environment
-# and runs the pod script with the fake nc first in PATH.
+# The fake kubectl keeps a pod as files. run logs its arguments and starts
+# the pod script here, in the background, with each --env in its
+# environment and the fake nc first in PATH; get gives the phase, logs the
+# output, delete records the deletion. FAKE_POD_HANGS: the pod never ends.
+# FAKE_NO_LOGS: logs fails.
 cat > "$tmp/bin/kubectl" << 'EOF2'
 #!/usr/bin/env bash
-printf '%s\n' "$@" > "$FAKE_DIR/args"
-envs=()
-while [ $# -gt 0 ]; do
-  case "$1" in
-  --env=*) envs+=("${1#--env=}") ;;
-  -c) shift; break ;;
-  esac
-  shift
-done
-env "${envs[@]}" PATH="$FAKE_DIR/pod:$PATH" sh -c "$1"
+P="$FAKE_DIR/podstate"
+all=("$@")
+[ "$1" = -n ] && shift 2
+sub=$1
+case "$sub" in
+run)
+  printf '%s\n' "${all[@]}" > "$FAKE_DIR/args"
+  envs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --env=*) envs+=("${1#--env=}") ;;
+    -c) shift; break ;;
+    esac
+    shift
+  done
+  mkdir -p "$P"
+  [ -n "${FAKE_POD_HANGS:-}" ] && exit 0
+  ( env "${envs[@]}" PATH="$FAKE_DIR/pod:$PATH" sh -c "$1" > "$P/log" 2>&1; echo $? > "$P/rc" ) > /dev/null 2>&1 &
+  ;;
+get)
+  if [ -f "$P/rc" ]; then
+    [ "$(cat "$P/rc")" = 0 ] && echo Succeeded || echo Failed
+  elif [ -n "${FAKE_POD_HANGS:-}" ]; then echo Pending
+  else echo Running
+  fi ;;
+logs)
+  [ -n "${FAKE_NO_LOGS:-}" ] && { echo "error: no log" >&2; exit 1; }
+  cat "$P/log" ;;
+delete)
+  echo "$*" >> "$FAKE_DIR/deletes"
+  rm -rf "$P" ;;
+esac
 EOF2
 # The fake nc is relay-mx on 10025. It waits for the PROXY header, then
 # greets. FAKE_RCPT is the reply to RCPT TO, after FAKE_RCPT_DELAY seconds.
@@ -68,7 +93,7 @@ EOF2
 chmod +x "$tmp/bin/kubectl" "$tmp/pod/nc"
 
 run() {
-  rm -f "$tmp/events" "$tmp/lines"
+  rm -rf "$tmp/events" "$tmp/lines" "$tmp/deletes" "$tmp/podstate"
   PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp" PROBE_REPLY_WAIT="${WAIT:-5}" bash "$script" "$@" > "$tmp/out" 2>&1 && echo 0 || echo $?
 }
 
@@ -108,5 +133,22 @@ want "quote in the marker refused" "$(run u2@d00001.test 250 "m'4")" 2
 want "reply wait 0 refused" "$(WAIT=0 run u2@d00001.test 250 m4)" 2
 want "no greeting: no guess" "$(WAIT=1 FAKE_NO_GREETING=1 FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m5)" 3
 want "no greeting: no command after the PROXY header" "$(wc -l < "$tmp/lines" | tr -d ' ')" 1
+
+# The pod is never attached to: its output comes from its log after it ends,
+# also when it ends at once. It is deleted on every way out.
+FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m10 > /dev/null
+want "no attach and no --rm: the pod is started on its own" "$(grep -cxE -- '-i|--rm|--stdin|--attach' "$tmp/args" || true)" 0
+want "the transcript comes from the log" "$(grep -c '^marker=m10 rcpt_reply=250 2.1.5 Ok data_reply=250' "$tmp/out")" 1
+want "pod deleted after success" "$(grep -c '^delete pod mx-probe-' "$tmp/deletes")" 1
+want "pod deleted after exit 1" "$(FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 450 m11; grep -c '^delete pod' "$tmp/deletes")" "1
+1"
+want "pod deleted after exit 4" "$(FAKE_DATA='451 4.3.0 no' FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m12; grep -c '^delete pod' "$tmp/deletes")" "4
+1"
+want "pod that never ends: exit 5" "$(PROBE_POD_WAIT=2 FAKE_POD_HANGS=1 FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m13)" 5
+want "pod that never ends: deleted" "$(grep -c '^delete pod' "$tmp/deletes")" 1
+want "pod that never ends: the reason is named" "$(grep -c 'did not end in 2s (phase Pending)' "$tmp/out")" 1
+want "log not readable: exit 5" "$(FAKE_NO_LOGS=1 FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m14)" 5
+want "log not readable: deleted" "$(grep -c '^delete pod' "$tmp/deletes")" 1
+want "pod wait 0 refused" "$(PROBE_POD_WAIT=0 run u2@d00001.test 250 m4)" 2
 
 [ "$fails" -eq 0 ] || { echo "$fails mx-probe check(s) failed"; exit 1; }
