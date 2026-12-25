@@ -161,7 +161,7 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		level = slog.LevelInfo
 	}
 	h.log.Log(ctx, level, "policyd: sending limit reached", "direction", "send", "mailbox", mailbox,
-		"limit", limit, "level", d.Level, "used", res.Used, "free_at", res.HourEnd.UTC().Format(time.RFC3339),
+		"limit", limit, "level", d.Level, "used", res.Used, "free_at", res.WindowEnd.UTC().Format(time.RFC3339),
 		"protocol_state", state, "instance", req["instance"])
 	return h.cfg.SendRefusedAction, resultRefused
 }
@@ -254,7 +254,7 @@ func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string
 		level = slog.LevelInfo
 	}
 	h.log.Log(ctx, level, "policyd: receiving limit reached", "direction", "receive", "mailbox", t.Key, "recipient", rcpt,
-		"limit", d.Limit, "level", d.Level, "used", res.Used, "free_at", res.HourEnd.UTC().Format(time.RFC3339),
+		"limit", d.Limit, "level", d.Level, "used", res.Used, "free_at", res.WindowEnd.UTC().Format(time.RFC3339),
 		"instance", req["instance"])
 	return h.cfg.ReceiveRefusedAction, resultRefused
 }

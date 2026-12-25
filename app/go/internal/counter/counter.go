@@ -1,7 +1,9 @@
 // Package counter keeps the counters of policyd in Redis: one key for each
-// direction, mailbox and clock hour. Redis only stores the numbers. policyd
-// takes the hour from its own clock, names the key, compares with the limit
-// and sets the lifetime.
+// direction and mailbox. The first message of a mailbox makes the key with
+// the lifetime of one window; the next messages only increase it. When the
+// key expires, the window ends and the next message opens a new one. Redis
+// only stores the numbers and the lifetime. policyd names the key, compares
+// with the limit and sets the lifetime.
 package counter
 
 import (
@@ -17,13 +19,14 @@ import (
 type Result struct {
 	// Allowed is false when the request goes over the limit.
 	Allowed bool
-	// Used is the count of this hour that the call saw.
+	// Used is the count of the current window that the call saw.
 	Used int64
-	// FirstRefusal is true for the first refusal of this mailbox in this hour
-	// in the whole installation: only that one is logged at INFO.
+	// FirstRefusal is true for the first refusal of this mailbox in this
+	// window in the whole installation: only that one is logged at INFO.
 	FirstRefusal bool
-	// HourEnd is when the count of this hour stops applying.
-	HourEnd time.Time
+	// WindowEnd is when the count of the current window stops applying: now
+	// plus the remaining lifetime of the key. Zero when there is no key.
+	WindowEnd time.Time
 }
 
 // Clock is the clock of policyd.
@@ -34,157 +37,225 @@ type Counter struct {
 	rdb       redis.UniversalClient
 	prefix    string
 	direction string
+	window    time.Duration
 	opTimeout time.Duration
 	now       Clock
 }
 
-// New makes a Counter. prefix is key_prefix; opTimeout is redis_op_timeout
-// and bounds each call.
-func New(rdb redis.UniversalClient, prefix, direction string, opTimeout time.Duration) *Counter {
-	return &Counter{rdb: rdb, prefix: prefix, direction: direction, opTimeout: opTimeout, now: time.Now}
+// New makes a Counter. prefix is key_prefix; window is the length of the
+// window, at least one millisecond (the configuration checks it); opTimeout
+// is redis_op_timeout and bounds each call.
+func New(rdb redis.UniversalClient, prefix, direction string, window, opTimeout time.Duration) *Counter {
+	return &Counter{rdb: rdb, prefix: prefix, direction: direction, window: window, opTimeout: opTimeout, now: time.Now}
 }
 
-// WithClock replaces the clock; for tests.
+// WithClock replaces the clock; for tests. The clock only turns the
+// remaining lifetime into a time: the window itself is the lifetime of the
+// key in Redis.
 func (c *Counter) WithClock(now Clock) *Counter {
 	c.now = now
 	return c
 }
 
-// hour is the key names and the end of the clock hour of t.
-type hour struct {
-	count, logged string
-	end           time.Time
-}
+// keys is the key names of one mailbox.
+type keys struct{ count, logged string }
 
-func (c *Counter) hourOf(mailbox string, t time.Time) hour {
-	t = t.UTC()
-	h := t.Format("2006010215")
-	return hour{
-		count:  c.prefix + c.direction + ":" + mailbox + ":" + h,
-		logged: c.prefix + "logged:" + c.direction + ":" + mailbox + ":" + h,
-		end:    t.Truncate(time.Hour).Add(time.Hour),
+func (c *Counter) keysOf(mailbox string) keys {
+	return keys{
+		count:  c.prefix + c.direction + ":" + mailbox,
+		logged: c.prefix + "logged:" + c.direction + ":" + mailbox,
 	}
 }
 
-// ttl is the time from t to the end of its hour, at least one millisecond:
-// the smallest lifetime SET PX takes, a protocol fact and not a setting. The
-// lifetime is relative, so a Redis clock that runs ahead of this pod cannot
-// make a key expire before it is written.
-func ttl(t, end time.Time) time.Duration {
-	if d := end.Sub(t); d >= time.Millisecond {
-		return d
+// end turns the PTTL answer into the end of the window: zero when the key
+// does not exist (-2), now plus the lifetime otherwise.
+func end(now time.Time, pttl time.Duration) time.Time {
+	if pttl <= 0 {
+		return time.Time{}
 	}
-	return time.Millisecond
+	return now.Add(pttl)
 }
 
-// Check reads the count of this hour (GET) and refuses when it already
-// reached limit. It writes nothing but the "refusal logged" flag.
+// noLifetime is the PTTL answer for a key without a lifetime.
+const noLifetime = time.Duration(-1)
+
+// add runs SET NX, INCRBY delta and PTTL in one pipeline, and gives the
+// key its lifetime again when PTTL says it has none: the key went away
+// between SET NX and INCRBY, and INCRBY made a new one without a lifetime.
+// The key is never left without one.
+func (c *Counter) add(ctx context.Context, key string, delta int64) (int64, time.Duration, error) {
+	var incr *redis.IntCmd
+	var pttl *redis.DurationCmd
+	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.SetArgs(ctx, key, 0, redis.SetArgs{Mode: "NX", TTL: c.window})
+		incr = p.IncrBy(ctx, key, delta)
+		pttl = p.PTTL(ctx, key)
+		return nil
+	})
+	// SET NX answers nil when the key is already there; only INCRBY counts.
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, 0, err
+	}
+	used, err := incr.Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	d, err := pttl.Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	if d == noLifetime {
+		if err := c.rdb.PExpire(ctx, key, c.window).Err(); err != nil {
+			return 0, 0, err
+		}
+		d = c.window
+	}
+	return used, d, nil
+}
+
+// takeBack runs DECRBY delta and PTTL in one pipeline. When PTTL says the
+// key has no lifetime, the key expired after INCRBY and DECRBY made a new
+// one that holds -delta: a lifetime would open a window with more room than
+// the limit, so the key is deleted and the next message opens a window
+// from zero. It gives the remaining lifetime, 0 when the key is gone.
+func (c *Counter) takeBack(ctx context.Context, key string, delta int64) (time.Duration, error) {
+	var pttl *redis.DurationCmd
+	if _, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.DecrBy(ctx, key, delta)
+		pttl = p.PTTL(ctx, key)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	d := pttl.Val()
+	if d == noLifetime {
+		if err := c.rdb.Del(ctx, key).Err(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	return d, nil
+}
+
+// Check reads the count of the current window (GET and PTTL) and refuses
+// when it already reached limit. It writes nothing but the "refusal logged"
+// flag.
 func (c *Counter) Check(ctx context.Context, mailbox string, limit int64) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
-	t := c.now()
-	h := c.hourOf(mailbox, t)
-	used, err := c.rdb.Get(ctx, h.count).Int64()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return Result{}, fmt.Errorf("counter: get: %w", err)
+	k := c.keysOf(mailbox)
+	used, d, err := c.read(ctx, k.count)
+	if err != nil {
+		return Result{}, err
 	}
-	res := Result{Allowed: used < limit, Used: used, HourEnd: h.end}
+	res := Result{Allowed: used < limit, Used: used, WindowEnd: end(c.now(), d)}
 	if !res.Allowed {
-		if res.FirstRefusal, err = c.markRefusal(ctx, h, t); err != nil {
+		if res.FirstRefusal, err = c.markRefusal(ctx, k, d); err != nil {
 			return Result{}, err
 		}
 	}
 	return res, nil
 }
 
+// read is GET and PTTL of key in one pipeline: the count (0 when there is
+// no key) and its remaining lifetime.
+func (c *Counter) read(ctx context.Context, key string) (int64, time.Duration, error) {
+	var get *redis.StringCmd
+	var pttl *redis.DurationCmd
+	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		get = p.Get(ctx, key)
+		pttl = p.PTTL(ctx, key)
+		return nil
+	})
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, 0, fmt.Errorf("counter: get: %w", err)
+	}
+	used, err := get.Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, 0, fmt.Errorf("counter: get: %w", err)
+	}
+	d, err := pttl.Result()
+	if err != nil {
+		return 0, 0, fmt.Errorf("counter: pttl: %w", err)
+	}
+	return used, d, nil
+}
+
 // Add adds delta, compares the new count with limit, and takes delta back
 // when the count went over it.
 //
 // The key is created with its lifetime before it is increased: SET key 0 NX
-// PX <to the end of the hour>, then INCRBY, in one pipeline. INCRBY and
-// DECRBY keep the lifetime. A pod that stops between the two commands leaves
-// a key that holds 0 and still expires; no key is ever left without one.
+// PX <window>, then INCRBY and PTTL, in one pipeline. INCRBY and DECRBY keep
+// the lifetime. A pod that stops between SET NX and INCRBY leaves a key that
+// holds 0 and still expires.
 func (c *Counter) Add(ctx context.Context, mailbox string, delta, limit int64) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
-	t := c.now()
-	h := c.hourOf(mailbox, t)
-	var incr *redis.IntCmd
-	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-		p.SetArgs(ctx, h.count, 0, redis.SetArgs{Mode: "NX", TTL: ttl(t, h.end)})
-		incr = p.IncrBy(ctx, h.count, delta)
-		return nil
-	})
-	// SET NX answers nil when the key is already there; only INCRBY counts.
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return Result{}, fmt.Errorf("counter: incrby: %w", err)
-	}
-	used, err := incr.Result()
+	k := c.keysOf(mailbox)
+	used, d, err := c.add(ctx, k.count, delta)
 	if err != nil {
 		return Result{}, fmt.Errorf("counter: incrby: %w", err)
 	}
 	if used <= limit {
-		return Result{Allowed: true, Used: used, HourEnd: h.end}, nil
+		return Result{Allowed: true, Used: used, WindowEnd: end(c.now(), d)}, nil
 	}
-	// Over the limit: take delta back. The key may have expired since: SET NX
-	// gives it a lifetime again before DECRBY touches it. When this hour has
-	// already ended by this pod's clock, nobody reads the key again.
-	now := c.now()
-	if now.Before(h.end) {
-		if _, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			p.SetArgs(ctx, h.count, 0, redis.SetArgs{Mode: "NX", TTL: ttl(now, h.end)})
-			p.DecrBy(ctx, h.count, delta)
-			return nil
-		}); err != nil && !errors.Is(err, redis.Nil) {
-			return Result{}, fmt.Errorf("counter: decrby: %w", err)
-		}
+	// Over the limit: take delta back. When the key expired in between,
+	// takeBack deletes the key that DECRBY made.
+	if d, err = c.takeBack(ctx, k.count, delta); err != nil {
+		return Result{}, fmt.Errorf("counter: decrby: %w", err)
 	}
-	res := Result{Allowed: false, Used: used - delta, HourEnd: h.end}
-	if res.FirstRefusal, err = c.markRefusal(ctx, h, now); err != nil {
+	res := Result{Allowed: false, Used: used - delta, WindowEnd: end(c.now(), d)}
+	if res.FirstRefusal, err = c.markRefusal(ctx, k, d); err != nil {
 		return Result{}, err
 	}
 	return res, nil
 }
 
-// markRefusal sets the "refusal logged" flag of the hour with SET NX and
-// reports whether this call set it.
-func (c *Counter) markRefusal(ctx context.Context, h hour, t time.Time) (bool, error) {
-	ok, err := c.rdb.SetNX(ctx, h.logged, 1, ttl(t, h.end)).Result()
+// markRefusal sets the "refusal logged" flag of the window with SET NX, for
+// the remaining lifetime d of the count, and reports whether this call set
+// it.
+func (c *Counter) markRefusal(ctx context.Context, k keys, d time.Duration) (bool, error) {
+	if d <= 0 {
+		d = c.window
+	}
+	ok, err := c.rdb.SetNX(ctx, k.logged, 1, d).Result()
 	if err != nil {
 		return false, fmt.Errorf("counter: set nx: %w", err)
 	}
 	return ok, nil
 }
 
-// Usage is the count of mailbox in the current clock hour, for the admin
-// port: it reads and changes nothing else.
+// Usage is the count of mailbox in the current window, for the admin port:
+// it reads and changes nothing else.
 type Usage struct {
-	Key     string // the Redis key of the hour
-	Used    int64
-	HourEnd time.Time
+	Key  string // the Redis key of the count
+	Used int64
+	// WindowEnd is now plus the remaining lifetime of the key; zero when
+	// there is no key, that is no window is open.
+	WindowEnd time.Time
 }
 
-// Peek reads the count of the current hour.
+// Peek reads the count of the current window.
 func (c *Counter) Peek(ctx context.Context, mailbox string) (Usage, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
-	h := c.hourOf(mailbox, c.now())
-	used, err := c.rdb.Get(ctx, h.count).Int64()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return Usage{}, fmt.Errorf("counter: get: %w", err)
+	k := c.keysOf(mailbox)
+	used, d, err := c.read(ctx, k.count)
+	if err != nil {
+		return Usage{}, err
 	}
-	return Usage{Key: h.count, Used: used, HourEnd: h.end}, nil
+	return Usage{Key: k.count, Used: used, WindowEnd: end(c.now(), d)}, nil
 }
 
-// Reset deletes the count of the current hour, only that key, and reports
-// whether there was one.
+// Reset deletes the count of the current window, only that key, and
+// reports whether there was one. The next message opens a new window.
 func (c *Counter) Reset(ctx context.Context, mailbox string) (Usage, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
-	h := c.hourOf(mailbox, c.now())
-	n, err := c.rdb.Del(ctx, h.count).Result()
+	k := c.keysOf(mailbox)
+	n, err := c.rdb.Del(ctx, k.count).Result()
 	if err != nil {
 		return Usage{}, false, fmt.Errorf("counter: del: %w", err)
 	}
-	return Usage{Key: h.count, HourEnd: h.end}, n == 1, nil
+	return Usage{Key: k.count}, n == 1, nil
 }

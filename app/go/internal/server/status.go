@@ -15,8 +15,6 @@ import (
 // Status is the answer of GET /api/policyd/status.
 type Status struct {
 	User    string          `json:"user"`
-	Hour    time.Time       `json:"hour"`
-	HourEnd time.Time       `json:"hour_end"`
 	Send    DirectionStatus `json:"send"`
 	Receive DirectionStatus `json:"receive"`
 }
@@ -36,13 +34,16 @@ type DirectionStatus struct {
 	Left    *int64 `json:"left"` // null: no limit
 	// State is ok, limited, exempt (limits_enabled = 0), unlimited, or
 	// unknown (the alias answer is not known: the recipient is not counted).
-	State  string     `json:"state"`
-	FreeAt *time.Time `json:"free_at"` // the end of the hour when limited
+	State string `json:"state"`
+	// WindowEnd is the end of the current window of this direction: now plus
+	// the remaining lifetime of its counter. null: no window is open.
+	WindowEnd *time.Time `json:"window_end"`
+	FreeAt    *time.Time `json:"free_at"` // the end of the window when limited
 	// Error is the failure that made the answer partial.
 	Error string `json:"error,omitempty"`
 }
 
-// Status reports both directions of user for the current clock hour. It
+// Status reports both directions of user for their current windows. It
 // reads only: no counter changes, no refusal is logged.
 func (h *Handler) Status(ctx context.Context, user string) (Status, error) {
 	login, ok := normalizeLogin(user)
@@ -50,12 +51,11 @@ func (h *Handler) Status(ctx context.Context, user string) (Status, error) {
 		return Status{}, ErrBadUser
 	}
 	st := Status{User: login}
-	send, end, err := h.directionStatus(ctx, h.send, login, h.limits.Send(ctx, login))
+	send, err := h.directionStatus(ctx, h.send, login, h.limits.Send(ctx, login))
 	if err != nil {
 		return Status{}, err
 	}
-	st.Send, st.HourEnd = send, end
-	st.Hour = end.Add(-time.Hour)
+	st.Send = send
 
 	rcpt := stripDelimiter(login, h.cfg.RecipientDelimiter)
 	t := limits.Target{Key: rcpt}
@@ -70,22 +70,26 @@ func (h *Handler) Status(ctx context.Context, user string) (Status, error) {
 		return st, nil
 	case aerr != nil || t.Several:
 		d := limits.Decision{Enabled: true, Limit: h.cfg.ReceiveLimit, Level: limits.LevelGlobal, Global: h.cfg.ReceiveLimit}
-		st.Receive, _, err = h.directionStatus(ctx, h.receive, t.Key, d)
+		st.Receive, err = h.directionStatus(ctx, h.receive, t.Key, d)
 		if aerr != nil {
 			st.Receive.Error = aerr.Error()
 		}
 	default:
-		st.Receive, _, err = h.directionStatus(ctx, h.receive, t.Key, h.limits.Receive(ctx, t.Key))
+		st.Receive, err = h.directionStatus(ctx, h.receive, t.Key, h.limits.Receive(ctx, t.Key))
 	}
 	return st, err
 }
 
-func (h *Handler) directionStatus(ctx context.Context, c Counter, key string, d limits.Decision) (DirectionStatus, time.Time, error) {
+func (h *Handler) directionStatus(ctx context.Context, c Counter, key string, d limits.Decision) (DirectionStatus, error) {
 	usage, err := c.Peek(ctx, key)
 	if err != nil {
-		return DirectionStatus{}, time.Time{}, err
+		return DirectionStatus{}, err
 	}
 	s := DirectionStatus{Key: key, Global: d.Global, Applies: d.Level, Limit: d.Limit, Used: usage.Used}
+	if !usage.WindowEnd.IsZero() {
+		end := usage.WindowEnd
+		s.WindowEnd = &end
+	}
 	if d.Mailbox.Set {
 		s.Mailbox = &d.Mailbox.N
 	}
@@ -106,17 +110,16 @@ func (h *Handler) directionStatus(ctx context.Context, c Counter, key string, d 
 		s.State = "ok"
 		if left == 0 {
 			s.State = "limited"
-			end := usage.HourEnd
-			s.FreeAt = &end
+			s.FreeAt = s.WindowEnd
 		}
 	}
-	return s, usage.HourEnd, nil
+	return s, nil
 }
 
 // ResetResult is the answer of POST /api/policyd/reset.
 type ResetResult struct {
 	User string `json:"user"`
-	// Deleted holds, for each direction asked, the key of the current hour
+	// Deleted holds, for each direction asked, the key of the current window
 	// and whether it existed.
 	Deleted []ResetKey `json:"deleted"`
 }
@@ -134,10 +137,10 @@ var (
 	ErrNoDirection = errors.New("name send, receive or both")
 )
 
-// Reset deletes the counter of the current hour of user, only for the
+// Reset deletes the counter of the current window of user, only for the
 // directions asked: send counts on the login, receive on the mailbox the
-// user resolves to. Earlier hours, the other direction and the flag of the
-// first refusal stay.
+// user resolves to. The other direction and the flag of the first refusal
+// stay; the next message opens a new window.
 func (h *Handler) Reset(ctx context.Context, user string, send, receive bool) (ResetResult, error) {
 	login, ok := normalizeLogin(user)
 	if !ok {
