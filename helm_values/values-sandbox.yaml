@@ -35,6 +35,8 @@ config:
   sentinel_master: mymaster
   sentinel_user: sentinel
   on_redis_error: dunno
+  # The stand shows every decision of policyd (owner, 2026-12-25).
+  log_level: debug
   sql_driver: mysql
   limits_sql_query: >-
     SELECT (SELECT limits_enabled FROM mailbox WHERE username = %s) AS policyd_enabled,

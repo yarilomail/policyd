@@ -83,6 +83,9 @@ config:
   admin_tls_roles: [admin, policyd]
   admin_read_header_timeout: 10s
   error_log_interval: 60s
+  # Lowest level written: debug, info, warn or error. info: a refusal by a
+  # limit is one line; debug: one line for every decision.
+  log_level: info
   # The user database: mailbox and domain limits. Empty sql_driver: the
   # global limit for every mailbox. The DSN comes from sql.dsnSecret only.
   sql_driver: ""                 # mysql, postgres or sqlite

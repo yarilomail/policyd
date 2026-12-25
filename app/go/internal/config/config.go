@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -90,6 +91,9 @@ type Config struct {
 	ConnMax              int      `yaml:"conn_max"`
 	ShutdownDrain        Duration `yaml:"shutdown_drain"`
 	ErrorLogInterval     Duration `yaml:"error_log_interval"`
+	// LogLevel is the lowest level that is written: debug, info, warn or
+	// error. At info a refusal by a limit is a line; at debug every decision.
+	LogLevel string `yaml:"log_level"`
 
 	// The user database: mailbox and domain limits. Without sql_driver the
 	// global limit applies to every mailbox.
@@ -108,8 +112,14 @@ type Config struct {
 	RecipientDelimiter string `yaml:"recipient_delimiter"`
 }
 
+// logLevels are the values of log_level.
+var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError}
+
+// SlogLevel is log_level as a slog level.
+func (c Config) SlogLevel() slog.Level { return logLevels[c.LogLevel] }
+
 // Defaults are the values the owner decided on 2026-12-24 (docs-internal#560);
-// redis_retry_after on 2026-12-25 (policyd#11).
+// redis_retry_after and log_level on 2026-12-25 (policyd#11, docs-internal#559).
 func Defaults() Config {
 	return Config{
 		Listen:                   ":12341",
@@ -134,6 +144,7 @@ func Defaults() Config {
 		ConnMax:                  1024,
 		ShutdownDrain:            Duration(10 * time.Second),
 		ErrorLogInterval:         Duration(60 * time.Second),
+		LogLevel:                 "info",
 		SQLTimeout:               Duration(2 * time.Second),
 		SQLCacheTTL:              Duration(60 * time.Second),
 		SQLMaxConns:              10,
@@ -283,6 +294,9 @@ func (c Config) Check() error {
 	}
 	if c.ShutdownDrain <= 0 {
 		add("shutdown_drain must be above 0")
+	}
+	if _, ok := logLevels[c.LogLevel]; !ok {
+		add("log_level %q: want debug, info, warn or error", c.LogLevel)
 	}
 	if c.ErrorLogInterval <= 0 {
 		add("error_log_interval must be above 0")

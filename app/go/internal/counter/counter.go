@@ -21,9 +21,6 @@ type Result struct {
 	Allowed bool
 	// Used is the count of the current window that the call saw.
 	Used int64
-	// FirstRefusal is true for the first refusal of this mailbox in this
-	// window in the whole installation: only that one is logged at INFO.
-	FirstRefusal bool
 	// WindowEnd is when the count of the current window stops applying: now
 	// plus the remaining lifetime of the key. Zero when there is no key.
 	WindowEnd time.Time
@@ -58,13 +55,10 @@ func (c *Counter) WithClock(now Clock) *Counter {
 }
 
 // keys is the key names of one mailbox.
-type keys struct{ count, logged string }
+type keys struct{ count string }
 
 func (c *Counter) keysOf(mailbox string) keys {
-	return keys{
-		count:  c.prefix + c.direction + ":" + mailbox,
-		logged: c.prefix + "logged:" + c.direction + ":" + mailbox,
-	}
+	return keys{count: c.prefix + c.direction + ":" + mailbox}
 }
 
 // end turns the PTTL answer into the end of the window: zero when the key
@@ -138,8 +132,7 @@ func (c *Counter) takeBack(ctx context.Context, key string, delta int64) (time.D
 }
 
 // Check reads the count of the current window (GET and PTTL) and refuses
-// when it already reached limit. It writes nothing but the "refusal logged"
-// flag.
+// when it already reached limit. It writes nothing.
 func (c *Counter) Check(ctx context.Context, mailbox string, limit int64) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
@@ -148,13 +141,7 @@ func (c *Counter) Check(ctx context.Context, mailbox string, limit int64) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	res := Result{Allowed: used < limit, Used: used, WindowEnd: end(c.now(), d)}
-	if !res.Allowed {
-		if res.FirstRefusal, err = c.markRefusal(ctx, k, d); err != nil {
-			return Result{}, err
-		}
-	}
-	return res, nil
+	return Result{Allowed: used < limit, Used: used, WindowEnd: end(c.now(), d)}, nil
 }
 
 // read is GET and PTTL of key in one pipeline: the count (0 when there is
@@ -204,25 +191,7 @@ func (c *Counter) Add(ctx context.Context, mailbox string, delta, limit int64) (
 	if d, err = c.takeBack(ctx, k.count, delta); err != nil {
 		return Result{}, fmt.Errorf("counter: decrby: %w", err)
 	}
-	res := Result{Allowed: false, Used: used - delta, WindowEnd: end(c.now(), d)}
-	if res.FirstRefusal, err = c.markRefusal(ctx, k, d); err != nil {
-		return Result{}, err
-	}
-	return res, nil
-}
-
-// markRefusal sets the "refusal logged" flag of the window with SET NX, for
-// the remaining lifetime d of the count, and reports whether this call set
-// it.
-func (c *Counter) markRefusal(ctx context.Context, k keys, d time.Duration) (bool, error) {
-	if d <= 0 {
-		d = c.window
-	}
-	ok, err := c.rdb.SetNX(ctx, k.logged, 1, d).Result()
-	if err != nil {
-		return false, fmt.Errorf("counter: set nx: %w", err)
-	}
-	return ok, nil
+	return Result{Allowed: false, Used: used - delta, WindowEnd: end(c.now(), d)}, nil
 }
 
 // Usage is the count of mailbox in the current window, for the admin port:
@@ -247,9 +216,8 @@ func (c *Counter) Peek(ctx context.Context, mailbox string) (Usage, error) {
 	return Usage{Key: k.count, Used: used, WindowEnd: end(c.now(), d)}, nil
 }
 
-// Reset deletes the count of the current window and the flag of its first
-// refusal, in one DEL, and reports whether there was a count. The next
-// message opens a new window, and its first refusal logs at INFO again.
+// Reset deletes the count of the current window and reports whether there
+// was one. The next message opens a new window.
 func (c *Counter) Reset(ctx context.Context, mailbox string) (Usage, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
@@ -257,7 +225,7 @@ func (c *Counter) Reset(ctx context.Context, mailbox string) (Usage, bool, error
 	var exists *redis.IntCmd
 	if _, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
 		exists = p.Exists(ctx, k.count)
-		p.Del(ctx, k.count, k.logged)
+		p.Del(ctx, k.count)
 		return nil
 	}); err != nil {
 		return Usage{}, false, fmt.Errorf("counter: del: %w", err)
