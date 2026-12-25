@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: policyd
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: policy
+              containerPort: {{ .Values.policyPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metricsPort }}
+              protocol: TCP
+            {{- if include "policyd.adminOn" . }}
+            - name: admin
+              containerPort: {{ .Values.adminPort }}
+              protocol: TCP
+            {{- end }}
+          args: ["-config", "/etc/policyd/policyd.yaml"]
+          {{- if or .Values.redis.passwordSecret.name .Values.redis.sentinelPasswordSecret.name .Values.config.sql_driver (include "policyd.adminOn" .) }}
+          env:
+            {{- if include "policyd.adminOn" . }}
+            - name: POLICYD_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "policyd.adminTokenSecret" . }}
+                  key: token
+            {{- end }}
+            {{- with .Values.redis.passwordSecret }}{{ if .name }}
+            - name: POLICYD_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}{{ end }}
+            {{- if .Values.config.sql_driver }}{{ with .Values.sql.dsnSecret }}
+            - name: POLICYD_SQL_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}{{ end }}
+            {{- with .Values.redis.sentinelPasswordSecret }}{{ if .name }}
+            - name: POLICYD_SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}{{ end }}
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+          volumeMounts:
+            - name: config
+              mountPath: /etc/policyd
+              readOnly: true
+            {{- if include "policyd.adminOn" . }}
+            - name: admin-tls
+              mountPath: /etc/policyd-tls
+              readOnly: true
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}
+        {{- if include "policyd.adminOn" . }}
+        - name: admin-tls
+          secret:
+            secretName: {{ include "policyd.adminTLSSecret" . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

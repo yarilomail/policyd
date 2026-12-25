@@ -1,0 +1,16 @@
+apiVersion: v2
+name: policyd
+description: Postfix policy service that limits the mail a mailbox sends and receives in one window
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://yarilomail.org
+sources:
+  - https://github.com/yarilomail/policyd
+annotations:
+  artifacthub.io/license: AGPL-3.0
+  artifacthub.io/links: |
+    - name: Website
+      url: https://yarilomail.org
+    - name: Source
+      url: https://github.com/yarilomail/policyd

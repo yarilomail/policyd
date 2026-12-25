@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  selector:
+    app: {{ .Release.Name }}
+  ports:
+    - name: policy
+      port: {{ .Values.policyPort }}
+      targetPort: policy
+      protocol: TCP
+    - name: metrics
+      port: {{ .Values.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+    {{- if include "policyd.adminOn" . }}
+    - name: admin
+      port: {{ .Values.adminPort }}
+      targetPort: admin
+      protocol: TCP
+    {{- end }}

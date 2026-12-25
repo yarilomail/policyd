@@ -1,0 +1,432 @@
+name: CI policyd
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+    paths:
+      - "app/**"
+      - "helm/**"
+      - "hack/**"
+      - ".github/workflows/ci.yaml"
+  workflow_dispatch:
+  # No path filter: Lint and Test are required checks, so every PR must get them.
+  pull_request:
+    branches:
+      - develop
+      - main
+
+env:
+  REGISTRY: ghcr.io
+  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/policyd
+  DOCKERHUB_IMAGE: docker.io/0kaba0/policyd
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # A push whose tree passed Lint, Test and Image start on its pull request is not checked
+  # again; any other push, and a manual run, is.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.check.outputs.code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Was this tree checked on its pull request
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TREE=$(git rev-parse "${GITHUB_SHA}^{tree}")
+            # gh reads GH_TOKEN from the environment: the token is in no argument.
+            HIT=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=gated-tree-${TREE}&per_page=20" \
+              --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || HIT=""
+            if [ -n "${HIT}" ]; then
+              echo "code=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::tree ${TREE} passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${HIT}; lint, test and image start are skipped"
+              exit 0
+            fi
+            echo "tree ${TREE} has no gated-tree artifact; lint, test and image start run"
+          fi
+          echo "code=true" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: app/go/go.mod
+          cache-dependency-path: app/go/go.mod
+
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+
+      - name: Run golangci-lint
+        working-directory: app/go
+        run: golangci-lint run ./...
+
+      - name: Run hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: app/go/Dockerfile
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v3.19.0
+
+      # helm lint, and the defaults and the image of the chart as released.
+      - name: Chart lint and release defaults
+        run: bash hack/ci/chart-defaults.sh
+
+  test:
+    name: Test
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: write
+      contents: read
+    # The counter tests run on a real Redis; POLICYD_REQUIRE_REDIS makes a
+    # missing one a failure, not a skip.
+    services:
+      redis:
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+      # The limits query runs on each database policyd supports; SQLite runs
+      # in the test itself.
+      mysql:
+        image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        ports:
+          - 3306:3306
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: policyd_test
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest" --health-interval 3s --health-timeout 3s --health-retries 30
+      postgres:
+        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: policyd_test
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      POLICYD_TEST_REDIS: redis://127.0.0.1:6379/15
+      POLICYD_REQUIRE_REDIS: "1"
+      POLICYD_TEST_MYSQL: root:test@tcp(127.0.0.1:3306)/policyd_test
+      POLICYD_TEST_POSTGRES: postgres://postgres:test@127.0.0.1:5432/policyd_test?sslmode=disable
+      POLICYD_REQUIRE_SQL: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: app/go/go.mod
+          cache-dependency-path: app/go/go.mod
+
+      - name: Install go-junit-report
+        run: go install github.com/jstemmer/go-junit-report/v2@latest
+
+      - name: Run tests
+        working-directory: app/go
+        run: |
+          set -o pipefail
+          go test -v -race -coverprofile=/tmp/cover.out ./... 2>&1 | go-junit-report -set-exit-code > /tmp/test-results.xml
+          go tool cover -func=/tmp/cover.out | tail -1
+
+      - name: Publish test results
+        uses: dorny/test-reporter@v3
+        if: always()
+        with:
+          name: Go Tests
+          path: /tmp/test-results.xml
+          reporter: java-junit
+          # A check run of its own; the default writes the report to the job
+          # summary only.
+          use-actions-summary: "false"
+
+  image:
+    name: Image start
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      # The image as the chart starts it: command and args from helm template.
+      - name: Build the image
+        run: docker build -t policyd:ci app/go
+
+      - name: Start it with the chart's args
+        run: bash hack/ci/image-start.sh policyd:ci redis://127.0.0.1:6379/0
+
+      - name: Stand Secrets script against a fake kubectl
+        run: bash hack/stand/secrets_test.sh
+
+      - name: Stand relay-mx probe against a fake kubectl
+        run: bash hack/stand/mx-probe_test.sh
+
+  record:
+    name: Record the checked tree
+    needs: [lint, test, image]
+    if: >-
+      github.event_name == 'pull_request' && needs.lint.result == 'success' &&
+      needs.test.result == 'success' && needs.image.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Name the tree
+        id: tree
+        run: |
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+          : > "${RUNNER_TEMP}/gated"
+
+      - name: Upload the marker
+        uses: actions/upload-artifact@v7
+        with:
+          name: gated-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/gated
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    name: Build & Push
+    # Lint, Test and Image start skipped by Changes count as passed.
+    if: >-
+      github.event_name == 'push' && !cancelled() &&
+      contains(fromJSON('["success","skipped"]'), needs.lint.result) &&
+      contains(fromJSON('["success","skipped"]'), needs.test.result) &&
+      contains(fromJSON('["success","skipped"]'), needs.image.result) &&
+      needs.changes.result == 'success'
+    needs: [changes, lint, test, image]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: build-main-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+      # The keyless cosign signature of the release chart is issued for this workflow's identity.
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        run: |
+          APP_VERSION=$(awk '/^appVersion:/{gsub(/"/, ""); print $2}' helm/Chart.yaml)
+          RELEASE_TAG="v${APP_VERSION}"
+          # Releases come from main only; develop builds carry the -dev.N version as a tag.
+          IS_RELEASE=false
+          if [ "${GITHUB_REF_NAME}" = main ] && ! git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | grep -q "${RELEASE_TAG}"; then
+            IS_RELEASE=true
+          fi
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Docker Hub keeps releases and latest only; develop pushes to GHCR alone.
+      - name: Log in to Docker Hub
+        if: github.ref_name == 'main'
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: docker.io
+          username: 0kaba0
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract metadata (GHCR)
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=sha,prefix=,format=short
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
+            type=raw,value=develop,enable=${{ github.ref_name == 'develop' }}
+            type=raw,value=${{ steps.version.outputs.app_version }},enable=${{ github.ref_name == 'develop' }}
+            type=raw,value=${{ steps.version.outputs.app_version }},enable=${{ steps.version.outputs.is_release == 'true' }}
+
+      - name: Extract metadata (Docker Hub)
+        id: meta_hub
+        if: github.ref_name == 'main'
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ env.DOCKERHUB_IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=raw,value=${{ steps.version.outputs.app_version }},enable=${{ steps.version.outputs.is_release == 'true' }}
+
+      - name: Build
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: app/go
+          file: app/go/Dockerfile
+          # Into the local daemon only: nothing is published before the scan.
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            ${{ steps.meta_hub.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.app_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # The runtime stage runs apk upgrade: rebuilt every time, the Go
+          # builder keeps the cache.
+          no-cache-filters: runtime
+
+      ## The image about to be published, before any tag of it exists in a
+      ## registry: a finding stops the job with nothing pushed. The scheduled
+      ## Trivy run builds its own image and cannot see what a cached layer
+      ## left in this one.
+      - name: Trivy - the image to publish
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.build.outputs.imageid }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      ## The scanned image, tag by tag; each line names the digest the registry got.
+      - name: Push
+        env:
+          TAGS: |
+            ${{ steps.meta.outputs.tags }}
+            ${{ steps.meta_hub.outputs.tags }}
+        run: |
+          printf '%s\n' "$TAGS" | while read -r tag; do
+            [ -n "$tag" ] || continue
+            docker push --quiet "$tag" >/dev/null
+            echo "$tag $(docker inspect --format '{{join .RepoDigests " "}}' "$tag")"
+          done
+
+      - name: Generate release notes
+        if: steps.version.outputs.is_release == 'true'
+        uses: orhun/git-cliff-action@v4
+        id: cliff
+        with:
+          config: cliff.toml
+          args: --unreleased --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create git tag and GitHub Release
+        if: steps.version.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # GITHUB_TOKEN may not push a ref whose range touches .github/workflows,
+          # and that scope cannot be granted to it. Let the release API create the
+          # tag instead: it points at a commit that already exists.
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --target "${{ github.sha }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes-file RELEASE_NOTES.md
+
+      - name: Update Docker Hub description
+        if: github.ref_name == 'main'
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: 0kaba0
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: 0kaba0/policyd
+          readme-filepath: README.md
+
+      - name: Cleanup old package versions
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: policyd
+          package-type: container
+          min-versions-to-keep: 10
+          token: ${{ secrets.GHCR_DELETE_TOKEN }}
+
+      ## The chart goes to ghcr.io/<owner>/charts on a release, which Artifact
+      ## Hub indexes.
+      - name: Set up Helm
+        if: steps.version.outputs.is_release == 'true'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v3.19.0
+
+      - name: Set up ORAS
+        if: steps.version.outputs.is_release == 'true'
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: Install cosign
+        if: steps.version.outputs.is_release == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Push and sign the Helm chart
+        if: steps.version.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts"
+          VERSION="${{ steps.version.outputs.app_version }}"
+          echo "${GH_TOKEN}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          echo "${GH_TOKEN}" | cosign login ghcr.io --username "${{ github.actor }}" --password-stdin
+          echo "${GH_TOKEN}" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
+          # A published chart version is never overwritten.
+          if ! helm show chart "oci://${REPO}/policyd" --version "${VERSION}" >/dev/null 2>&1; then
+            helm package helm --destination "${RUNNER_TEMP}/chart"
+            helm push "${RUNNER_TEMP}/chart/policyd-${VERSION}.tgz" "oci://${REPO}"
+          fi
+          hack/release/sign-chart.sh "${REPO}/policyd" "${VERSION}" ci.yaml

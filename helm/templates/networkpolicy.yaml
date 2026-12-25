@@ -1,0 +1,32 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if not .Values.networkPolicy.policydFrom }}
+{{- fail "networkPolicy.policydFrom must name the relay pods: the policy protocol has no authentication" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: {{ .Values.policyPort }}
+          protocol: TCP
+      from:
+        {{- toYaml .Values.networkPolicy.policydFrom | nindent 8 }}
+    - ports:
+        - port: {{ .Values.metricsPort }}
+          protocol: TCP
+    {{- if and (include "policyd.adminOn" .) .Values.networkPolicy.adminFrom }}
+    - ports:
+        - port: {{ .Values.adminPort }}
+          protocol: TCP
+      from:
+        {{- toYaml .Values.networkPolicy.adminFrom | nindent 8 }}
+    {{- end }}
+{{- end }}
