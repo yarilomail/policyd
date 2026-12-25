@@ -17,7 +17,8 @@ mkdir -p "$tmp/bin"
 cat > "$tmp/bin/kubectl" << 'EOF2'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$FAKE_DIR/args"
-printf '220 relay-mx ESMTP\r\n250-relay-mx\r\n250-PIPELINING\r\n250 8BITMIME\r\n250 2.1.0 Ok\r\n'
+[ -n "${FAKE_NO_GREETING:-}" ] || printf '220 relay-mx ESMTP\r\n'
+printf '250-relay-mx\r\n250-PIPELINING\r\n250 8BITMIME\r\n250 2.1.0 Ok\r\n'
 printf '%s\r\n' "$FAKE_RCPT"
 case "$FAKE_RCPT" in 250*) printf '354 End data\r\n250 2.0.0 Ok: queued\r\n' ;; *) printf '554 5.5.1 Error: no valid recipients\r\n' ;; esac
 printf '221 2.0.0 Bye\r\n'
@@ -42,5 +43,9 @@ want "code other than 250 or 450 refused" "$(run u2@d00001.test 550 m4)" 2
 want "recipient without a domain refused" "$(run u2 250 m4)" 2
 want "shell text in the recipient refused" "$(run 'u2@d00001.test;id' 250 m4)" 2
 want "quote in the marker refused" "$(run u2@d00001.test 250 "m'4")" 2
+want "no greeting: no guess" "$(FAKE_NO_GREETING=1 FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m5)" 3
+want "no greeting: the 354 reply is not taken for RCPT" "$(grep -c 'rcpt_reply=354' "$tmp/out" || true)" 0
+FAKE_RCPT='250 2.1.5 Ok' run u2@d00001.test 250 m6 > /dev/null
+want "pod prints the replies from a file at the end" "$(grep -c 'nc -w 20 relay-mx.yarilo-relay 10025 > /tmp/replies' "$tmp/args")" 1
 
 [ "$fails" -eq 0 ] || { echo "$fails mx-probe check(s) failed"; exit 1; }
