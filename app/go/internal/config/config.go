@@ -73,6 +73,10 @@ type Config struct {
 	SentinelUser     string   `yaml:"sentinel_user"`
 	SentinelPassword string   `yaml:"sentinel_password"`
 	RedisOpTimeout   Duration `yaml:"redis_op_timeout"`
+	// RedisRetryAfter is how long a pod does not call Redis after a Redis
+	// failure: requests in that time get on_redis_error at once. Then one
+	// request calls Redis again.
+	RedisRetryAfter Duration `yaml:"redis_retry_after"`
 
 	// OnRedisError is "dunno" (let the mail through) or "defer".
 	OnRedisError         string `yaml:"on_redis_error"`
@@ -104,7 +108,8 @@ type Config struct {
 	RecipientDelimiter string `yaml:"recipient_delimiter"`
 }
 
-// Defaults are the values the owner decided on 2026-12-24 (docs-internal#560).
+// Defaults are the values the owner decided on 2026-12-24 (docs-internal#560);
+// redis_retry_after on 2026-12-25 (policyd#11).
 func Defaults() Config {
 	return Config{
 		Listen:                   ":12341",
@@ -118,6 +123,7 @@ func Defaults() Config {
 		LimitWindow:              Duration(60 * time.Minute),
 		KeyPrefix:                "yarilo:policyd:",
 		RedisOpTimeout:           Duration(2 * time.Second),
+		RedisRetryAfter:          Duration(10 * time.Second),
 		OnRedisError:             "dunno",
 		DeferAction:              "451 4.3.0 Rate limit service unavailable",
 		SendRefusedAction:        "450 4.7.1 Sending limit reached, try again later",
@@ -243,6 +249,9 @@ func (c Config) Check() error {
 	}
 	if c.RedisOpTimeout <= 0 {
 		add("redis_op_timeout must be above 0")
+	}
+	if c.RedisRetryAfter <= 0 {
+		add("redis_retry_after must be above 0")
 	}
 	if c.LimitWindow <= 0 {
 		add("limit_window must be above 0")

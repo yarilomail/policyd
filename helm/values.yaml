@@ -64,6 +64,9 @@ config:
   sentinel_master: ""
   sentinel_user: ""
   redis_op_timeout: 2s
+  # After a Redis failure a pod does not call Redis for this time: the
+  # requests get on_redis_error at once. Then one request tries Redis again.
+  redis_retry_after: 10s
   # When Redis does not answer: dunno lets the mail through, defer refuses
   # it for now with defer_action.
   on_redis_error: dunno

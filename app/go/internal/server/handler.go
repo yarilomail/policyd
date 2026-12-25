@@ -49,6 +49,7 @@ type Handler struct {
 	aliases *limits.Aliases // nil: a recipient counts on its own address
 	metrics *Metrics
 	errLog  *rateLog
+	gate    *redisGate
 	log     *slog.Logger
 }
 
@@ -57,7 +58,7 @@ type Handler struct {
 // recipient to its mailbox; nil counts each recipient on its own address.
 func NewHandler(cfg config.Config, send, receive Counter, lim *limits.Resolver, aliases *limits.Aliases, m *Metrics, log *slog.Logger) *Handler {
 	return &Handler{cfg: cfg, send: send, receive: receive, limits: lim, aliases: aliases, metrics: m,
-		errLog: newRateLog(cfg.ErrorLogInterval.D()), log: log}
+		errLog: newRateLog(cfg.ErrorLogInterval.D()), gate: newRedisGate(cfg.RedisRetryAfter.D()), log: log}
 }
 
 // SQLError counts a failed query and logs it at most once in
@@ -140,17 +141,14 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		return dunno, resultAllowed
 	}
 
-	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
-	defer cancel()
-	var res counter.Result
-	var err error
-	if state == "RCPT" {
-		res, err = h.send.Check(rctx, mailbox, limit)
-	} else {
-		res, err = h.send.Add(rctx, mailbox, n, limit)
-	}
-	if err != nil {
-		return h.redisFailed(err, mailbox, req["instance"])
+	res, ok := h.withRedis(ctx, mailbox, req["instance"], func(rctx context.Context) (counter.Result, error) {
+		if state == "RCPT" {
+			return h.send.Check(rctx, mailbox, limit)
+		}
+		return h.send.Add(rctx, mailbox, n, limit)
+	})
+	if !ok {
+		return h.failureAction(), resultError
 	}
 	if res.Allowed {
 		return dunno, resultAllowed
@@ -166,15 +164,40 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 	return h.cfg.SendRefusedAction, resultRefused
 }
 
-func (h *Handler) redisFailed(err error, mailbox, instance string) (string, string) {
-	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
-	if h.errLog.allow("redis") {
-		h.log.Error("policyd: redis failed; on_redis_error applies", "err", err, "mailbox", mailbox,
-			"on_redis_error", h.cfg.OnRedisError, "instance", instance)
-	} else {
-		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "instance", instance)
+// withRedis runs one counter call under redis_op_timeout, behind the gate.
+// ok is false when Redis gave no answer: the call failed, or the gate kept
+// the request away from Redis after a failure. The caller then answers with
+// on_redis_error. One ERROR line opens the gate and one INFO line closes it;
+// the requests between them log at Debug.
+func (h *Handler) withRedis(ctx context.Context, mailbox, instance string, call func(context.Context) (counter.Result, error)) (counter.Result, bool) {
+	pass, probe := h.gate.enter()
+	if !pass {
+		h.metrics.RedisSkipped.Inc()
+		h.log.Debug("policyd: redis skipped after a failure", "mailbox", mailbox, "instance", instance)
+		return counter.Result{}, false
 	}
-	return h.failureAction(), resultError
+	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
+	res, err := call(rctx)
+	cancel()
+	// A request that its own connection or the shutdown cut says nothing
+	// about Redis: it does not open the gate.
+	aborted := err != nil && ctx.Err() != nil
+	opened, closed := h.gate.done(probe, err, aborted)
+	if closed {
+		h.log.Info("policyd: redis answers again; requests call it again", "mailbox", mailbox, "instance", instance)
+	}
+	if err == nil {
+		return res, true
+	}
+	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
+	if opened {
+		h.log.Error("policyd: redis failed; on_redis_error applies without a call to redis for redis_retry_after",
+			"err", err, "mailbox", mailbox, "on_redis_error", h.cfg.OnRedisError,
+			"redis_retry_after", h.cfg.RedisRetryAfter.D().String(), "instance", instance)
+	} else {
+		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "aborted", aborted, "instance", instance)
+	}
+	return counter.Result{}, false
 }
 
 // sendLimit is the sending limit of mailbox: from the database when it
@@ -239,11 +262,11 @@ func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string
 	if d.Limit == 0 {
 		return dunno, resultAllowed
 	}
-	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
-	defer cancel()
-	res, err := h.receive.Add(rctx, t.Key, 1, d.Limit)
-	if err != nil {
-		return h.redisFailed(err, t.Key, req["instance"])
+	res, ok := h.withRedis(ctx, t.Key, req["instance"], func(rctx context.Context) (counter.Result, error) {
+		return h.receive.Add(rctx, t.Key, 1, d.Limit)
+	})
+	if !ok {
+		return h.failureAction(), resultError
 	}
 	if res.Allowed {
 		return dunno, resultAllowed

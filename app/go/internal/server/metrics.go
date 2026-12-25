@@ -12,6 +12,7 @@ type Metrics struct {
 	Refusals      *prometheus.CounterVec
 	BackendErrors *prometheus.CounterVec
 	SQLCache      *prometheus.CounterVec
+	RedisSkipped  prometheus.Counter
 	Duration      *prometheus.HistogramVec
 	ConnOpen      prometheus.Gauge
 	ConnRefused   prometheus.Counter
@@ -37,6 +38,10 @@ func NewMetrics() *Metrics {
 			Name: "yarilo_policyd_sql_cache_total",
 			Help: "Limit lookups by result: hit (from the cache) or miss (a query to the database).",
 		}, []string{"result"}),
+		RedisSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "yarilo_policyd_redis_skipped_total",
+			Help: "Requests that got the on_redis_error action without a call to Redis, in redis_retry_after after a Redis failure.",
+		}),
 		Duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "yarilo_policyd_request_duration_seconds",
 			Help: "Time to answer one policy request.",
@@ -50,7 +55,7 @@ func NewMetrics() *Metrics {
 			Help: "Policy connections closed at once because conn_max were open.",
 		}),
 	}
-	m.Registry.MustRegister(m.Requests, m.Refusals, m.BackendErrors, m.SQLCache, m.Duration, m.ConnOpen, m.ConnRefused,
+	m.Registry.MustRegister(m.Requests, m.Refusals, m.BackendErrors, m.SQLCache, m.RedisSkipped, m.Duration, m.ConnOpen, m.ConnRefused,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

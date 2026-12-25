@@ -16,7 +16,7 @@ func TestDefaultsAreTheDecidedValues(t *testing.T) {
 	want := Defaults()
 	want.RedisAddr = "redis://127.0.0.1:6379/0"
 	if c.Listen != ":12341" || c.MetricsListen != ":8081" || c.MetricsReadHeaderTimeout.D() != 10*time.Second ||
-		c.SendLimit != 300 || c.LimitWindow.D() != 60*time.Minute || c.KeyPrefix != "yarilo:policyd:" || c.RedisOpTimeout.D() != 2*time.Second ||
+		c.SendLimit != 300 || c.LimitWindow.D() != 60*time.Minute || c.KeyPrefix != "yarilo:policyd:" || c.RedisOpTimeout.D() != 2*time.Second || c.RedisRetryAfter.D() != 10*time.Second ||
 		c.OnRedisError != "dunno" || c.RequestMaxBytes != 65536 || c.RequestMaxAttributes != 100 ||
 		c.ConnIdleTimeout.D() != 330*time.Second || c.ConnMax != 1024 || c.ShutdownDrain.D() != 10*time.Second ||
 		c.ErrorLogInterval.D() != 60*time.Second ||
@@ -62,6 +62,8 @@ func TestChecksNameTheirKey(t *testing.T) {
 		{"key_prefix: \"\"\n", "key_prefix"},
 		{"sentinel_addrs: [\"a:26379\"]\n", "sentinel_master"},
 		{"redis_op_timeout: 0s\n", "redis_op_timeout"},
+		{"redis_retry_after: 0s\n", "redis_retry_after"},
+		{"redis_retry_after: -1s\n", "redis_retry_after"},
 		{"limit_window: 0s\n", "limit_window"},
 		{"limit_window: -1m\n", "limit_window"},
 		{"on_redis_error: drop\n", "on_redis_error"},

@@ -176,24 +176,28 @@ func TestRedisFailureGivesTheChosenAction(t *testing.T) {
 	for _, tc := range []struct{ key, want string }{{"dunno", "DUNNO"}, {"defer", "451 4.3.0 Rate limit service unavailable"}} {
 		fc := &fakeCounter{err: errors.New("redis down")}
 		h, m, lb := newHandler(t, "on_redis_error: "+tc.key+"\n", fc)
-		now := time.Unix(0, 0)
-		h.errLog.now = func() time.Time { return now }
 		var cs connState
 		for i := 0; i < 3; i++ {
 			if a := h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs); a != tc.want {
 				t.Fatalf("on_redis_error %s: %q, want %q", tc.key, a, tc.want)
 			}
 		}
+		// The first request calls Redis and opens the gate; the next two
+		// get the action without a call.
+		if len(fc.calls) != 1 {
+			t.Fatalf("on_redis_error %s: %d Redis calls, want 1", tc.key, len(fc.calls))
+		}
 		if n := lb.count("level=ERROR"); n != 1 {
-			t.Fatalf("%d ERROR lines in one error_log_interval, want 1", n)
+			t.Fatalf("%d ERROR lines, want 1", n)
 		}
-		now = now.Add(60 * time.Second)
-		_ = h.Handle(context.Background(), sendReq("RCPT"), &cs)
-		if n := lb.count("level=ERROR"); n != 2 {
-			t.Fatalf("%d ERROR lines after error_log_interval, want 2", n)
+		if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 1 {
+			t.Fatalf("backend errors = %v, want 1", v)
 		}
-		if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 4 {
-			t.Fatalf("backend errors = %v, want 4", v)
+		if v := testutil.ToFloat64(m.RedisSkipped); v != 2 {
+			t.Fatalf("skipped = %v, want 2", v)
+		}
+		if v := testutil.ToFloat64(m.Requests.WithLabelValues("send", "END-OF-MESSAGE", "error")); v != 3 {
+			t.Fatalf("error requests = %v, want 3", v)
 		}
 	}
 }

@@ -2,8 +2,8 @@ apiVersion: v2
 name: policyd
 description: Postfix policy service that limits the mail a mailbox sends and receives in one window
 type: application
-version: 0.1.0-dev.9
-appVersion: "0.1.0-dev.9"
+version: 0.1.0-dev.10
+appVersion: "0.1.0-dev.10"
 home: https://yarilomail.org
 sources:
   - https://github.com/yarilomail/policyd

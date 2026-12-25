@@ -154,7 +154,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	log.Info("policyd: started", "version", version, "listen", cfg.Listen, "metrics_listen", cfg.MetricsListen, "admin_listen", cfg.AdminListen,
-		"send_limit", cfg.SendLimit, "receive_limit", cfg.ReceiveLimit, "aliases", cfg.AliasSQLQuery != "", "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "sentinel", len(cfg.SentinelAddrs) > 0)
+		"send_limit", cfg.SendLimit, "receive_limit", cfg.ReceiveLimit, "aliases", cfg.AliasSQLQuery != "", "sql_driver", cfg.SQLDriver, "on_redis_error", cfg.OnRedisError, "redis_retry_after", cfg.RedisRetryAfter.D().String(), "sentinel", len(cfg.SentinelAddrs) > 0)
 	// Ready once the policy port is bound. Redis is not needed for that: a
 	// request without Redis gets the on_redis_error action.
 	ready.Store(true)
