@@ -85,6 +85,43 @@ limit. `policyd_enabled` = 0 puts the mailbox outside the limits. Use a
 database user that can only read. policyd starts without a database
 connection.
 
+## Log
+
+Each line is one JSON object on standard output, with `time`, `level` and
+`msg`. The lines of the Redis client library use the same format.
+`log_level` sets the lowest level that policyd writes: `debug`, `info`
+(default), `warn` or `error`.
+
+- INFO: each refusal by a limit, one line for each refused request. A
+  change of the Redis master is also INFO. When Redis answers again after a
+  failure, policyd writes one INFO line.
+- Debug: one line for each other decision. This includes the RCPT check of
+  the sending relay, which writes no counter, and each request that gets
+  `on_redis_error` without a call to Redis.
+- ERROR: a failure of Redis or of the database, at most one line in
+  `error_log_interval`. The first Redis failure of an outage always writes
+  one line.
+
+A decision line has `msg` `policyd: decision` and these fields: `direction`,
+`protocol_state`, `result`, `mailbox` (the counter key), `recipient`,
+`sasl_username`, `client_address`, `queue_id`, `instance`. When the limit is
+known, the line also has `limit` and `level` (`mailbox`, `domain` or
+`global`). When Redis answered, the line also has `used`, `left` and
+`window_end`. The values of `result` are `refused`, `allowed`, `exempt`,
+`unlimited`, `error`, `unauthenticated` and `misconfigured`.
+
+Examples, one for each result:
+
+```json
+{"time":"2026-12-25T17:05:12.4Z","level":"INFO","msg":"policyd: decision","direction":"send","protocol_state":"END-OF-MESSAGE","result":"refused","mailbox":"u41@d00001.test","recipient":"","sasl_username":"u41@d00001.test","client_address":"10.1.4.7","queue_id":"3F2A1286CFB","instance":"9c.6770a1b2.4e21.0","limit":3,"level":"mailbox","used":3,"left":0,"window_end":"2026-12-25T17:58:40Z"}
+{"time":"2026-12-25T17:05:10.1Z","level":"DEBUG","msg":"policyd: decision","direction":"receive","protocol_state":"RCPT","result":"allowed","mailbox":"u40@d00001.test","recipient":"limit40@d00001.test","sasl_username":"","client_address":"203.0.113.7","queue_id":"","instance":"a1.6770a1b0.1b2.0","limit":3,"level":"mailbox","used":1,"left":2,"window_end":"2026-12-25T18:05:10Z"}
+{"time":"2026-12-25T17:05:11.0Z","level":"DEBUG","msg":"policyd: decision","direction":"send","protocol_state":"RCPT","result":"exempt","mailbox":"noc@d00001.test","recipient":"u2@d00001.test","sasl_username":"noc@d00001.test","client_address":"10.1.4.7","queue_id":"","instance":"9c.6770a1b1.4e22.0"}
+{"time":"2026-12-25T17:05:11.3Z","level":"DEBUG","msg":"policyd: decision","direction":"receive","protocol_state":"RCPT","result":"unlimited","mailbox":"postmaster@d00001.test","recipient":"postmaster@d00001.test","sasl_username":"","client_address":"203.0.113.7","queue_id":"","instance":"a1.6770a1b1.1b3.0","limit":0,"level":"mailbox"}
+{"time":"2026-12-25T17:05:13.8Z","level":"DEBUG","msg":"policyd: decision","direction":"send","protocol_state":"RCPT","result":"error","mailbox":"u1@d00001.test","recipient":"u2@d00001.test","sasl_username":"u1@d00001.test","client_address":"10.1.4.7","queue_id":"","instance":"9c.6770a1b3.4e23.0","limit":300,"level":"global"}
+{"time":"2026-12-25T17:05:14.2Z","level":"DEBUG","msg":"policyd: decision","direction":"send","protocol_state":"RCPT","result":"unauthenticated","mailbox":"","recipient":"u2@d00001.test","sasl_username":"","client_address":"10.1.4.9","queue_id":"","instance":"9c.6770a1b4.4e24.0"}
+{"time":"2026-12-25T17:05:14.9Z","level":"DEBUG","msg":"policyd: decision","direction":"relay","protocol_state":"RCPT","result":"misconfigured","mailbox":"","recipient":"","sasl_username":"","client_address":"10.1.4.9","queue_id":"","instance":"9c.6770a1b5.4e25.0"}
+```
+
 ## Admin port
 
 `admin_listen` (default `:12342`) serves `yarctl policyd` over HTTPS:
@@ -92,7 +129,7 @@ connection.
 | Route | Answer |
 |:--|:--|
 | `GET /api/policyd/status?user=A` | both directions of `A` for their current windows: the mailbox, domain and global limits, the level that applies, used, left, state, `window_end` (now plus the remaining lifetime of the counter; `null` when no window is open) and `free_at` (the same time, when the state is `limited`); for receiving also the key `A` counts on after the aliases |
-| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named and the flag of its first refusal; the next message opens a new window |
+| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named; the next message opens a new window |
 | `GET /api/policyd/stats` | the counters of this pod since its start |
 
 The port does not start without TLS. It needs `admin_tls_cert`,

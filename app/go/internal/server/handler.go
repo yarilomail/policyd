@@ -32,7 +32,21 @@ const (
 	resultMisconfigured   = "misconfigured"
 	// resultExempt: the mailbox is outside the limits (limits_enabled = 0).
 	resultExempt = "exempt"
+	// resultUnlimited: the limit that applies is 0, no limit; not counted.
+	resultUnlimited = "unlimited"
 )
+
+// decision is what one request found, for its log line.
+type decision struct {
+	mailbox   string // the counter key
+	recipient string // the recipient as counted, when there is one
+	limited   bool   // limit and level are known
+	limit     int64
+	level     string
+	counted   bool // Redis answered: used and windowEnd are known
+	used      int64
+	end       time.Time
+}
 
 const dunno = "DUNNO"
 
@@ -49,6 +63,7 @@ type Handler struct {
 	aliases *limits.Aliases // nil: a recipient counts on its own address
 	metrics *Metrics
 	errLog  *rateLog
+	gate    *redisGate
 	log     *slog.Logger
 }
 
@@ -57,7 +72,7 @@ type Handler struct {
 // recipient to its mailbox; nil counts each recipient on its own address.
 func NewHandler(cfg config.Config, send, receive Counter, lim *limits.Resolver, aliases *limits.Aliases, m *Metrics, log *slog.Logger) *Handler {
 	return &Handler{cfg: cfg, send: send, receive: receive, limits: lim, aliases: aliases, metrics: m,
-		errLog: newRateLog(cfg.ErrorLogInterval.D()), log: log}
+		errLog: newRateLog(cfg.ErrorLogInterval.D()), gate: newRedisGate(cfg.RedisRetryAfter.D()), log: log}
 }
 
 // SQLError counts a failed query and logs it at most once in
@@ -89,7 +104,9 @@ func (h *Handler) Handle(ctx context.Context, req policy.Request, cs *connState)
 	start := time.Now()
 	direction := req["policy_context"]
 	state := req["protocol_state"]
-	action, result := h.handle(ctx, req, direction, state, cs)
+	var rec decision
+	action, result := h.handle(ctx, req, direction, state, cs, &rec)
+	h.logDecision(ctx, req, direction, state, result, &rec)
 	label := direction
 	if label != "send" && label != "receive" {
 		label = "unknown"
@@ -99,7 +116,37 @@ func (h *Handler) Handle(ctx context.Context, req policy.Request, cs *connState)
 	return action
 }
 
-func (h *Handler) handle(ctx context.Context, req policy.Request, direction, state string, cs *connState) (string, string) {
+// logDecision writes one line for the request: INFO when a limit refused
+// it, Debug for every other result.
+func (h *Handler) logDecision(ctx context.Context, req policy.Request, direction, state, result string, rec *decision) {
+	level := slog.LevelDebug
+	if result == resultRefused {
+		level = slog.LevelInfo
+	}
+	if !h.log.Enabled(ctx, level) {
+		return
+	}
+	attrs := []any{"direction", direction, "protocol_state", state, "result", result, "mailbox", rec.mailbox,
+		"recipient", rec.recipient, "sasl_username", req["sasl_username"], "client_address", req["client_address"],
+		"queue_id", req["queue_id"], "instance", req["instance"]}
+	if rec.limited {
+		attrs = append(attrs, "limit", rec.limit, "level", rec.level)
+	}
+	if rec.counted {
+		left := rec.limit - rec.used
+		if left < 0 {
+			left = 0
+		}
+		end := ""
+		if !rec.end.IsZero() {
+			end = rec.end.UTC().Format(time.RFC3339)
+		}
+		attrs = append(attrs, "used", rec.used, "left", left, "window_end", end)
+	}
+	h.log.Log(ctx, level, "policyd: decision", attrs...)
+}
+
+func (h *Handler) handle(ctx context.Context, req policy.Request, direction, state string, cs *connState, rec *decision) (string, string) {
 	served := req["request"] == "smtpd_access_policy" &&
 		((direction == "send" && (state == "RCPT" || state == "END-OF-MESSAGE")) || (direction == "receive" && state == "RCPT"))
 	if !served {
@@ -111,7 +158,10 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		return h.failureAction(), resultMisconfigured
 	}
 	if direction == "receive" {
-		return h.handleReceive(ctx, req)
+		return h.handleReceive(ctx, req, rec)
+	}
+	if r, ok := normalizeLogin(req["recipient"]); ok {
+		rec.recipient = r
 	}
 	raw := req["sasl_username"]
 	if raw == "" {
@@ -122,6 +172,7 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		h.log.Debug("policyd: sasl_username is too long or has a control byte", "sasl_username", raw, "instance", req["instance"])
 		return dunno, resultError
 	}
+	rec.mailbox = mailbox
 	var n int64
 	if state == "END-OF-MESSAGE" {
 		var perr error
@@ -136,45 +187,68 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 		return dunno, resultExempt
 	}
 	limit := d.Limit
+	rec.limited, rec.limit, rec.level = true, limit, d.Level
 	if limit == 0 {
-		return dunno, resultAllowed
+		return dunno, resultUnlimited
 	}
 
-	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
-	defer cancel()
-	var res counter.Result
-	var err error
-	if state == "RCPT" {
-		res, err = h.send.Check(rctx, mailbox, limit)
-	} else {
-		res, err = h.send.Add(rctx, mailbox, n, limit)
+	res, ok := h.withRedis(ctx, mailbox, req["instance"], func(rctx context.Context) (counter.Result, error) {
+		if state == "RCPT" {
+			return h.send.Check(rctx, mailbox, limit)
+		}
+		return h.send.Add(rctx, mailbox, n, limit)
+	})
+	if !ok {
+		return h.failureAction(), resultError
 	}
-	if err != nil {
-		return h.redisFailed(err, mailbox, req["instance"])
-	}
+	rec.counted, rec.used, rec.end = true, res.Used, res.WindowEnd
 	if res.Allowed {
 		return dunno, resultAllowed
 	}
 	h.metrics.Refusals.WithLabelValues("send", d.Level).Inc()
-	level := slog.LevelDebug
-	if res.FirstRefusal {
-		level = slog.LevelInfo
-	}
-	h.log.Log(ctx, level, "policyd: sending limit reached", "direction", "send", "mailbox", mailbox,
-		"limit", limit, "level", d.Level, "used", res.Used, "free_at", res.WindowEnd.UTC().Format(time.RFC3339),
-		"protocol_state", state, "instance", req["instance"])
 	return h.cfg.SendRefusedAction, resultRefused
 }
 
-func (h *Handler) redisFailed(err error, mailbox, instance string) (string, string) {
-	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
-	if h.errLog.allow("redis") {
-		h.log.Error("policyd: redis failed; on_redis_error applies", "err", err, "mailbox", mailbox,
-			"on_redis_error", h.cfg.OnRedisError, "instance", instance)
-	} else {
-		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "instance", instance)
+// withRedis runs one counter call under redis_op_timeout, behind the gate.
+// ok is false when Redis gave no answer: the call failed, or the gate kept
+// the request away from Redis after a failure. The caller then answers with
+// on_redis_error. One ERROR line opens the gate and one INFO line closes it.
+// While Redis still fails, a failed call logs ERROR at most once in
+// error_log_interval, the line that opened the gate first; the other
+// requests log at Debug.
+func (h *Handler) withRedis(ctx context.Context, mailbox, instance string, call func(context.Context) (counter.Result, error)) (counter.Result, bool) {
+	pass, probe := h.gate.enter()
+	if !pass {
+		h.metrics.RedisSkipped.Inc()
+		h.log.Debug("policyd: redis skipped after a failure", "mailbox", mailbox, "instance", instance)
+		return counter.Result{}, false
 	}
-	return h.failureAction(), resultError
+	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
+	res, err := call(rctx)
+	cancel()
+	// A request that its own connection or the shutdown cut says nothing
+	// about Redis: it does not open the gate.
+	aborted := err != nil && ctx.Err() != nil
+	opened, closed := h.gate.done(probe, err, aborted)
+	if closed {
+		h.log.Info("policyd: redis answers again; requests call it again", "mailbox", mailbox, "instance", instance)
+	}
+	if err == nil {
+		return res, true
+	}
+	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
+	if opened {
+		h.errLog.mark("redis")
+		h.log.Error("policyd: redis failed; on_redis_error applies without a call to redis for redis_retry_after",
+			"err", err, "mailbox", mailbox, "on_redis_error", h.cfg.OnRedisError,
+			"redis_retry_after", h.cfg.RedisRetryAfter.D().String(), "instance", instance)
+	} else if !aborted && h.errLog.allow("redis") {
+		h.log.Error("policyd: redis still fails; on_redis_error applies", "err", err, "mailbox", mailbox,
+			"on_redis_error", h.cfg.OnRedisError, "redis_retry_after", h.cfg.RedisRetryAfter.D().String(), "instance", instance)
+	} else {
+		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "aborted", aborted, "instance", instance)
+	}
+	return counter.Result{}, false
 }
 
 // sendLimit is the sending limit of mailbox: from the database when it
@@ -199,19 +273,21 @@ func (h *Handler) counted(d limits.Decision) limits.Decision {
 }
 
 // handleReceive counts one recipient at RCPT on the mailbox it goes to.
-func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string, string) {
+func (h *Handler) handleReceive(ctx context.Context, req policy.Request, rec *decision) (string, string) {
 	rcpt, ok := normalizeLogin(req["recipient"])
 	if !ok || strings.IndexByte(rcpt, '@') <= 0 {
 		h.log.Debug("policyd: recipient is not an address", "recipient", req["recipient"], "instance", req["instance"])
 		return dunno, resultError
 	}
 	rcpt = stripDelimiter(rcpt, h.cfg.RecipientDelimiter)
+	rec.recipient = rcpt
 
 	t := limits.Target{Key: rcpt}
 	var aerr error
 	if h.aliases != nil {
 		t, aerr = h.aliases.Resolve(ctx, rcpt)
 	}
+	rec.mailbox = t.Key
 	var d limits.Decision
 	switch {
 	case errors.Is(aerr, limits.ErrAliasUnknown):
@@ -236,26 +312,21 @@ func (h *Handler) handleReceive(ctx context.Context, req policy.Request) (string
 	if !d.Enabled {
 		return dunno, resultExempt
 	}
+	rec.limited, rec.limit, rec.level = true, d.Limit, d.Level
 	if d.Limit == 0 {
-		return dunno, resultAllowed
+		return dunno, resultUnlimited
 	}
-	rctx, cancel := context.WithTimeout(ctx, h.cfg.RedisOpTimeout.D())
-	defer cancel()
-	res, err := h.receive.Add(rctx, t.Key, 1, d.Limit)
-	if err != nil {
-		return h.redisFailed(err, t.Key, req["instance"])
+	res, ok := h.withRedis(ctx, t.Key, req["instance"], func(rctx context.Context) (counter.Result, error) {
+		return h.receive.Add(rctx, t.Key, 1, d.Limit)
+	})
+	if !ok {
+		return h.failureAction(), resultError
 	}
+	rec.counted, rec.used, rec.end = true, res.Used, res.WindowEnd
 	if res.Allowed {
 		return dunno, resultAllowed
 	}
 	h.metrics.Refusals.WithLabelValues("receive", d.Level).Inc()
-	level := slog.LevelDebug
-	if res.FirstRefusal {
-		level = slog.LevelInfo
-	}
-	h.log.Log(ctx, level, "policyd: receiving limit reached", "direction", "receive", "mailbox", t.Key, "recipient", rcpt,
-		"limit", d.Limit, "level", d.Level, "used", res.Used, "free_at", res.WindowEnd.UTC().Format(time.RFC3339),
-		"instance", req["instance"])
 	return h.cfg.ReceiveRefusedAction, resultRefused
 }
 
@@ -308,6 +379,14 @@ type rateLog struct {
 
 func newRateLog(interval time.Duration) *rateLog {
 	return &rateLog{interval: interval, now: time.Now, last: map[string]time.Time{}}
+}
+
+// mark starts the interval of kind now: the next allow of kind is false
+// until error_log_interval has passed.
+func (r *rateLog) mark(kind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last[kind] = r.now()
 }
 
 func (r *rateLog) allow(kind string) bool {

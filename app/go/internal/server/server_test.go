@@ -107,18 +107,18 @@ func TestRcptChecksAndEndOfMessageAdds(t *testing.T) {
 }
 
 func TestRefusalAndItsLog(t *testing.T) {
-	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 50, FirstRefusal: true, WindowEnd: time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)}}
+	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 50, WindowEnd: time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)}}
 	h, m, lb := newHandler(t, "send_limit: 50\n", fc)
 	var cs connState
 	if a := h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs); a != "450 4.7.1 Sending limit reached, try again later" {
 		t.Fatalf("refusal = %q", a)
 	}
-	fc.res.FirstRefusal = false
 	_ = h.Handle(context.Background(), sendReq("RCPT"), &cs)
-	if lb.count("level=INFO msg=\"policyd: sending limit reached\"") != 1 || lb.count("level=DEBUG msg=\"policyd: sending limit reached\"") != 1 {
-		t.Fatalf("want one INFO then one Debug refusal line, log:\n%s", lb.String())
+	// Every refusal is an INFO line, not only the first of a window.
+	if n := lb.count("level=INFO msg=\"policyd: decision\""); n != 2 {
+		t.Fatalf("INFO refusal lines = %d, want 2, log:\n%s", n, lb.String())
 	}
-	for _, f := range []string{"mailbox=alice@example.com", "limit=50", "used=50", "level=global", "free_at=2026-12-24T11:00:00Z"} {
+	for _, f := range []string{"mailbox=alice@example.com", "limit=50", "used=50", "left=0", "level=global", "window_end=2026-12-24T11:00:00Z", "result=refused"} {
 		if !strings.Contains(lb.String(), f) {
 			t.Errorf("refusal log lacks %s", f)
 		}
@@ -176,24 +176,28 @@ func TestRedisFailureGivesTheChosenAction(t *testing.T) {
 	for _, tc := range []struct{ key, want string }{{"dunno", "DUNNO"}, {"defer", "451 4.3.0 Rate limit service unavailable"}} {
 		fc := &fakeCounter{err: errors.New("redis down")}
 		h, m, lb := newHandler(t, "on_redis_error: "+tc.key+"\n", fc)
-		now := time.Unix(0, 0)
-		h.errLog.now = func() time.Time { return now }
 		var cs connState
 		for i := 0; i < 3; i++ {
 			if a := h.Handle(context.Background(), sendReq("END-OF-MESSAGE"), &cs); a != tc.want {
 				t.Fatalf("on_redis_error %s: %q, want %q", tc.key, a, tc.want)
 			}
 		}
+		// The first request calls Redis and opens the gate; the next two
+		// get the action without a call.
+		if len(fc.calls) != 1 {
+			t.Fatalf("on_redis_error %s: %d Redis calls, want 1", tc.key, len(fc.calls))
+		}
 		if n := lb.count("level=ERROR"); n != 1 {
-			t.Fatalf("%d ERROR lines in one error_log_interval, want 1", n)
+			t.Fatalf("%d ERROR lines, want 1", n)
 		}
-		now = now.Add(60 * time.Second)
-		_ = h.Handle(context.Background(), sendReq("RCPT"), &cs)
-		if n := lb.count("level=ERROR"); n != 2 {
-			t.Fatalf("%d ERROR lines after error_log_interval, want 2", n)
+		if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 1 {
+			t.Fatalf("backend errors = %v, want 1", v)
 		}
-		if v := testutil.ToFloat64(m.BackendErrors.WithLabelValues("redis")); v != 4 {
-			t.Fatalf("backend errors = %v, want 4", v)
+		if v := testutil.ToFloat64(m.RedisSkipped); v != 2 {
+			t.Fatalf("skipped = %v, want 2", v)
+		}
+		if v := testutil.ToFloat64(m.Requests.WithLabelValues("send", "END-OF-MESSAGE", "error")); v != 3 {
+			t.Fatalf("error requests = %v, want 3", v)
 		}
 	}
 }
@@ -209,7 +213,7 @@ func TestRequestsTheCounterDoesNotSee(t *testing.T) {
 		{"control byte in login", "", "error", func(r policy.Request) { r["sasl_username"] = "a\x01b" }},
 		{"no recipient_count at the end", "", "error", func(r policy.Request) { r["recipient_count"] = "" }},
 		{"recipient_count 0", "", "error", func(r policy.Request) { r["recipient_count"] = "0" }},
-		{"send_limit 0 is no limit", "send_limit: 0\n", "allowed", func(policy.Request) {}},
+		{"send_limit 0 is no limit", "send_limit: 0\n", "unlimited", func(policy.Request) {}},
 	} {
 		fc := &fakeCounter{}
 		h, m, _ := newHandler(t, tc.extra, fc)
@@ -873,14 +877,14 @@ func TestReceiveRedisFailure(t *testing.T) {
 }
 
 func TestReceiveNoLimitAndFirstRefusal(t *testing.T) {
-	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 3, FirstRefusal: true}}
+	fc := &fakeCounter{res: counter.Result{Allowed: false, Used: 3}}
 	h, _, lb := receiveHandler(t, "", map[string]limits.Row{"z@a.test": {Enabled: setv(1), ReceiveMailbox: setv(0)}}, &aliasMap{}, fc)
 	var cs connState
 	if a := h.Handle(context.Background(), rcptReq("z@a.test"), &cs); a != "DUNNO" || len(fc.calls) != 0 {
 		t.Fatalf("receive limit 0 = %q, calls %+v", a, fc.calls)
 	}
 	_ = h.Handle(context.Background(), rcptReq("w@a.test"), &cs)
-	if lb.count("level=INFO msg=\"policyd: receiving limit reached\"") != 1 {
+	if lb.count("level=INFO msg=\"policyd: decision\" direction=receive") != 1 {
 		t.Fatalf("want one INFO refusal line:\n%s", lb.String())
 	}
 }
@@ -1011,7 +1015,6 @@ func TestResetDeletesOnlyTheCurrentWindowOfTheDirection(t *testing.T) {
 		"send now":      prefix + "send:info@a.test",
 		"receive now":   prefix + "receive:bob@a.test",
 		"receive raw":   prefix + "receive:info@a.test",
-		"logged":        prefix + "logged:send:info@a.test",
 		"other mailbox": prefix + "send:carol@a.test",
 	}
 	for _, k := range keys {
@@ -1034,7 +1037,7 @@ func TestResetDeletesOnlyTheCurrentWindowOfTheDirection(t *testing.T) {
 		t.Fatalf("reset send = %+v", res)
 	}
 	for name, want := range map[string]bool{"send now": false, "receive now": true, "receive raw": true,
-		"logged": false, "other mailbox": true} {
+		"other mailbox": true} {
 		if exists(name) != want {
 			t.Errorf("after reset send: %s exists %v, want %v", name, !want, want)
 		}

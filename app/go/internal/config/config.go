@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -73,6 +74,10 @@ type Config struct {
 	SentinelUser     string   `yaml:"sentinel_user"`
 	SentinelPassword string   `yaml:"sentinel_password"`
 	RedisOpTimeout   Duration `yaml:"redis_op_timeout"`
+	// RedisRetryAfter is how long a pod does not call Redis after a Redis
+	// failure: requests in that time get on_redis_error at once. Then one
+	// request calls Redis again.
+	RedisRetryAfter Duration `yaml:"redis_retry_after"`
 
 	// OnRedisError is "dunno" (let the mail through) or "defer".
 	OnRedisError         string `yaml:"on_redis_error"`
@@ -86,6 +91,9 @@ type Config struct {
 	ConnMax              int      `yaml:"conn_max"`
 	ShutdownDrain        Duration `yaml:"shutdown_drain"`
 	ErrorLogInterval     Duration `yaml:"error_log_interval"`
+	// LogLevel is the lowest level that is written: debug, info, warn or
+	// error. At info a refusal by a limit is a line; at debug every decision.
+	LogLevel string `yaml:"log_level"`
 
 	// The user database: mailbox and domain limits. Without sql_driver the
 	// global limit applies to every mailbox.
@@ -104,7 +112,14 @@ type Config struct {
 	RecipientDelimiter string `yaml:"recipient_delimiter"`
 }
 
-// Defaults are the values the owner decided on 2026-12-24 (docs-internal#560).
+// logLevels are the values of log_level.
+var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError}
+
+// SlogLevel is log_level as a slog level.
+func (c Config) SlogLevel() slog.Level { return logLevels[c.LogLevel] }
+
+// Defaults are the values the owner decided on 2026-12-24 (docs-internal#560);
+// redis_retry_after and log_level on 2026-12-25 (policyd#11, docs-internal#559).
 func Defaults() Config {
 	return Config{
 		Listen:                   ":12341",
@@ -118,6 +133,7 @@ func Defaults() Config {
 		LimitWindow:              Duration(60 * time.Minute),
 		KeyPrefix:                "yarilo:policyd:",
 		RedisOpTimeout:           Duration(2 * time.Second),
+		RedisRetryAfter:          Duration(10 * time.Second),
 		OnRedisError:             "dunno",
 		DeferAction:              "451 4.3.0 Rate limit service unavailable",
 		SendRefusedAction:        "450 4.7.1 Sending limit reached, try again later",
@@ -128,6 +144,7 @@ func Defaults() Config {
 		ConnMax:                  1024,
 		ShutdownDrain:            Duration(10 * time.Second),
 		ErrorLogInterval:         Duration(60 * time.Second),
+		LogLevel:                 "info",
 		SQLTimeout:               Duration(2 * time.Second),
 		SQLCacheTTL:              Duration(60 * time.Second),
 		SQLMaxConns:              10,
@@ -244,6 +261,9 @@ func (c Config) Check() error {
 	if c.RedisOpTimeout <= 0 {
 		add("redis_op_timeout must be above 0")
 	}
+	if c.RedisRetryAfter <= 0 {
+		add("redis_retry_after must be above 0")
+	}
 	if c.LimitWindow <= 0 {
 		add("limit_window must be above 0")
 	}
@@ -274,6 +294,9 @@ func (c Config) Check() error {
 	}
 	if c.ShutdownDrain <= 0 {
 		add("shutdown_drain must be above 0")
+	}
+	if _, ok := logLevels[c.LogLevel]; !ok {
+		add("log_level %q: want debug, info, warn or error", c.LogLevel)
 	}
 	if c.ErrorLogInterval <= 0 {
 		add("error_log_interval must be above 0")

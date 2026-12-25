@@ -96,12 +96,12 @@ func TestAddUpToTheLimit(t *testing.T) {
 		}
 	}
 	r, err := c.Add(ctx, "a@x", 1, 3)
-	if err != nil || r.Allowed || r.Used != 3 || !r.FirstRefusal {
-		t.Fatalf("4th add = %+v, %v; want refused, used 3, first refusal", r, err)
+	if err != nil || r.Allowed || r.Used != 3 {
+		t.Fatalf("4th add = %+v, %v; want refused, used 3", r, err)
 	}
 	r, _ = c.Add(ctx, "a@x", 1, 3)
-	if r.Allowed || r.FirstRefusal {
-		t.Fatalf("5th add = %+v; want refused, not the first refusal", r)
+	if r.Allowed || r.Used != 3 {
+		t.Fatalf("5th add = %+v; want refused, used 3", r)
 	}
 	// A message that does not fit as a whole is refused as a whole.
 	c2 := newC(rdb, prefix(t), hour, fixed(at1030))
@@ -119,7 +119,7 @@ func TestAddUpToTheLimit(t *testing.T) {
 // The key names no hour: the mailbox and the direction only.
 func TestKeyHasNoHour(t *testing.T) {
 	c := New(nil, "p:", "receive", hour, time.Second)
-	if k := c.keysOf("a@x"); k.count != "p:receive:a@x" || k.logged != "p:logged:receive:a@x" {
+	if k := c.keysOf("a@x"); k.count != "p:receive:a@x" {
 		t.Fatalf("keys = %+v", k)
 	}
 }
@@ -135,12 +135,17 @@ func TestCheckReadsWithoutWriting(t *testing.T) {
 		t.Fatal("Check created the count key")
 	}
 	_, _ = c.Add(ctx, "a@x", 2, 2)
+	before, _ := rdb.Keys(ctx, c.prefix+"*").Result()
 	r, err := c.Check(ctx, "a@x", 2)
-	if err != nil || r.Allowed || r.Used != 2 || !r.FirstRefusal {
+	if err != nil || r.Allowed || r.Used != 2 {
 		t.Fatalf("check at the limit = %+v, %v", r, err)
 	}
 	if got, _ := rdb.Get(ctx, c.keysOf("a@x").count).Int64(); got != 2 {
 		t.Fatalf("Check changed the count to %d", got)
+	}
+	// A refusal at Check writes no key either.
+	if after, _ := rdb.Keys(ctx, c.prefix+"*").Result(); len(after) != len(before) {
+		t.Fatalf("keys before %v, after a refused Check %v", before, after)
 	}
 }
 
@@ -269,8 +274,8 @@ func TestEveryKeyHasALifetime(t *testing.T) {
 	c := newC(rdb, prefix(t), hour, fixed(at1030))
 	k := c.keysOf("a@x")
 	_, _ = c.Add(ctx, "a@x", 1, 1)
-	_, _ = c.Add(ctx, "a@x", 1, 1) // refused: DECRBY and the logged flag
-	for _, key := range []string{k.count, k.logged} {
+	_, _ = c.Add(ctx, "a@x", 1, 1) // refused: DECRBY keeps the lifetime
+	for _, key := range []string{k.count} {
 		d, err := rdb.PTTL(ctx, key).Result()
 		if err != nil || d <= hour-time.Minute || d > hour {
 			t.Fatalf("PTTL %s = %v, %v; want about one window", key, d, err)
@@ -543,8 +548,6 @@ func TestEachFailedCommandIsAnError(t *testing.T) {
 		{name: "pttl after SET NX nil", setup: withTTL(1), fail: []string{"pttl"}, call: "add", want: "counter: incrby"},
 		{name: "pexpire of a key without a lifetime", setup: noTTL(1), fail: []string{"pexpire"}, call: "add", want: "counter: incrby"},
 		{name: "decrby over the limit", setup: withTTL(1), fail: []string{"decrby"}, call: "add-over", want: "counter: decrby"},
-		{name: "logged flag at add", setup: withTTL(1), fail: []string{"set"}, onKey: ":logged:", call: "add-over", want: "counter: set nx"},
-		{name: "logged flag at check", setup: withTTL(1), fail: []string{"set"}, onKey: ":logged:", call: "check-over", want: "counter: set nx"},
 		{name: "get of a value that is not a number", setup: func(rdb redis.UniversalClient, key string) {
 			_ = rdb.Set(ctx, key, "x", hour).Err()
 		}, call: "check", want: "counter: get"},
@@ -558,7 +561,7 @@ func TestEachFailedCommandIsAnError(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(rdb, key)
 			}
-			defer rdb.Del(ctx, key, c.keysOf("a@x").logged)
+			defer rdb.Del(ctx, key)
 			fh := &failHook{fail: map[string]bool{}, onKey: tc.onKey}
 			for _, n := range tc.fail {
 				fh.fail[n] = true
@@ -608,30 +611,27 @@ func noTTL(v int64) func(redis.UniversalClient, string) {
 	return func(rdb redis.UniversalClient, key string) { _ = rdb.Set(context.Background(), key, v, 0).Err() }
 }
 
-// A reset deletes the flag of the first refusal with the count: after it,
-// the mailbox reaches the limit again and that refusal is the first one
-// again, logged at INFO.
-func TestResetClearsTheFirstRefusal(t *testing.T) {
+// A reset deletes the count: the next message opens a new window and is
+// allowed again.
+func TestResetDeletesTheCount(t *testing.T) {
 	rdb := testRedis(t)
 	ctx := context.Background()
 	c := newC(rdb, prefix(t), hour, fixed(at1030))
 	k := c.keysOf("a@x")
 	_, _ = c.Add(ctx, "a@x", 1, 1)
-	if r, _ := c.Add(ctx, "a@x", 1, 1); r.Allowed || !r.FirstRefusal {
-		t.Fatalf("first refusal = %+v", r)
+	if r, _ := c.Add(ctx, "a@x", 1, 1); r.Allowed {
+		t.Fatalf("over the limit = %+v", r)
 	}
 	if _, existed, err := c.Reset(ctx, "a@x"); err != nil || !existed {
 		t.Fatalf("reset = %v, %v", existed, err)
 	}
-	if n, _ := rdb.Exists(ctx, k.count, k.logged).Result(); n != 0 {
-		t.Fatalf("after reset %d of the count and the flag are left, want none", n)
+	if n, _ := rdb.Exists(ctx, k.count).Result(); n != 0 {
+		t.Fatal("after reset the count is left")
 	}
-	_, _ = c.Add(ctx, "a@x", 1, 1)
-	r, err := c.Add(ctx, "a@x", 1, 1)
-	if err != nil || r.Allowed || !r.FirstRefusal {
-		t.Fatalf("refusal after reset = %+v, %v; want refused and the first refusal", r, err)
+	if r, err := c.Add(ctx, "a@x", 1, 1); err != nil || !r.Allowed || r.Used != 1 {
+		t.Fatalf("after reset = %+v, %v; want allowed, used 1", r, err)
 	}
-	if r, _ := c.Check(ctx, "a@x", 1); r.FirstRefusal {
-		t.Fatalf("a later refusal = %+v; want not the first", r)
+	if _, existed, err := c.Reset(ctx, "b@x"); err != nil || existed {
+		t.Fatalf("reset of no count = %v, %v", existed, err)
 	}
 }

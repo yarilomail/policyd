@@ -64,6 +64,9 @@ config:
   sentinel_master: ""
   sentinel_user: ""
   redis_op_timeout: 2s
+  # After a Redis failure a pod does not call Redis for this time: the
+  # requests get on_redis_error at once. Then one request tries Redis again.
+  redis_retry_after: 10s
   # When Redis does not answer: dunno lets the mail through, defer refuses
   # it for now with defer_action.
   on_redis_error: dunno
@@ -80,6 +83,9 @@ config:
   admin_tls_roles: [admin, policyd]
   admin_read_header_timeout: 10s
   error_log_interval: 60s
+  # Lowest level written: debug, info, warn or error. info: a refusal by a
+  # limit is one line; debug: one line for every decision.
+  log_level: info
   # The user database: mailbox and domain limits. Empty sql_driver: the
   # global limit for every mailbox. The DSN comes from sql.dsnSecret only.
   sql_driver: ""                 # mysql, postgres or sqlite
