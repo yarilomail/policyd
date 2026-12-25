@@ -19,6 +19,7 @@ func gateHandler(t *testing.T, fc *fakeCounter) (*Handler, *Metrics, *logBuf, *t
 	h, m, lb := newHandler(t, "redis_retry_after: 10s\n", fc)
 	now := time.Unix(1000, 0)
 	h.gate.now = func() time.Time { return now }
+	h.errLog.now = func() time.Time { return now }
 	return h, m, lb, &now
 }
 
@@ -62,21 +63,38 @@ func TestRedisGateWindowAndProbe(t *testing.T) {
 		t.Fatalf("a failed probe did not open the window again: %d calls", fc.n())
 	}
 	if n := lb.count("level=ERROR"); n != 1 {
-		t.Fatalf("ERROR lines = %d, want 1 for one outage", n)
+		t.Fatalf("ERROR lines in one error_log_interval = %d, want 1", n)
+	}
+
+	// Redis still fails after error_log_interval (60s): the next failed
+	// probe logs a second ERROR line, the one after it in the same interval
+	// does not.
+	*now = time.Unix(1061, 0)
+	_ = rcpt()
+	if fc.n() != 3 {
+		t.Fatalf("Redis calls at the probe after the interval = %d, want 3", fc.n())
+	}
+	if n := lb.count("redis still fails"); n != 1 {
+		t.Fatalf("ERROR lines of a failed probe after error_log_interval = %d, want 1", n)
+	}
+	*now = time.Unix(1071, 0)
+	_ = rcpt()
+	if fc.n() != 4 || lb.count("level=ERROR") != 2 {
+		t.Fatalf("a probe in the same interval: %d calls, %d ERROR lines, want 4 and 2", fc.n(), lb.count("level=ERROR"))
 	}
 
 	// Redis answers again: the probe succeeds, one INFO line, and each
 	// request after it calls Redis.
 	fc.setErr(nil)
 	fc.res = counter.Result{Allowed: true}
-	*now = time.Unix(1020, 0)
+	*now = time.Unix(1081, 0)
 	for i := 0; i < 3; i++ {
 		if a := rcpt(); a != "DUNNO" {
 			t.Fatalf("after the recovery = %q", a)
 		}
 	}
-	if fc.n() != 5 {
-		t.Fatalf("Redis calls after the recovery = %d, want 5", fc.n())
+	if fc.n() != 7 {
+		t.Fatalf("Redis calls after the recovery = %d, want 7", fc.n())
 	}
 	if n := lb.count("redis answers again"); n != 1 {
 		t.Fatalf("INFO lines for the recovery = %d, want 1", n)
@@ -85,11 +103,18 @@ func TestRedisGateWindowAndProbe(t *testing.T) {
 		t.Fatalf("allowed after the recovery = %v, want 3", v)
 	}
 
-	// A second outage logs a second ERROR line.
+	// A second outage opens the window with its own ERROR line, also inside
+	// error_log_interval of the last one, and starts a new interval.
 	fc.setErr(errors.New("redis down"))
+	*now = time.Unix(1130, 0)
 	_ = rcpt()
-	if n := lb.count("level=ERROR"); n != 2 {
-		t.Fatalf("ERROR lines after a second outage = %d, want 2", n)
+	if n := lb.count("level=ERROR"); n != 3 {
+		t.Fatalf("ERROR lines after a second outage = %d, want 3", n)
+	}
+	*now = time.Unix(1140, 0)
+	_ = rcpt()
+	if n := lb.count("level=ERROR"); n != 3 {
+		t.Fatalf("a failed probe 10s after the opening logged ERROR: %d lines", n)
 	}
 }
 

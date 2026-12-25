@@ -167,8 +167,10 @@ func (h *Handler) handle(ctx context.Context, req policy.Request, direction, sta
 // withRedis runs one counter call under redis_op_timeout, behind the gate.
 // ok is false when Redis gave no answer: the call failed, or the gate kept
 // the request away from Redis after a failure. The caller then answers with
-// on_redis_error. One ERROR line opens the gate and one INFO line closes it;
-// the requests between them log at Debug.
+// on_redis_error. One ERROR line opens the gate and one INFO line closes it.
+// While Redis still fails, a failed call logs ERROR at most once in
+// error_log_interval, the line that opened the gate first; the other
+// requests log at Debug.
 func (h *Handler) withRedis(ctx context.Context, mailbox, instance string, call func(context.Context) (counter.Result, error)) (counter.Result, bool) {
 	pass, probe := h.gate.enter()
 	if !pass {
@@ -191,9 +193,13 @@ func (h *Handler) withRedis(ctx context.Context, mailbox, instance string, call 
 	}
 	h.metrics.BackendErrors.WithLabelValues("redis").Inc()
 	if opened {
+		h.errLog.mark("redis")
 		h.log.Error("policyd: redis failed; on_redis_error applies without a call to redis for redis_retry_after",
 			"err", err, "mailbox", mailbox, "on_redis_error", h.cfg.OnRedisError,
 			"redis_retry_after", h.cfg.RedisRetryAfter.D().String(), "instance", instance)
+	} else if !aborted && h.errLog.allow("redis") {
+		h.log.Error("policyd: redis still fails; on_redis_error applies", "err", err, "mailbox", mailbox,
+			"on_redis_error", h.cfg.OnRedisError, "redis_retry_after", h.cfg.RedisRetryAfter.D().String(), "instance", instance)
 	} else {
 		h.log.Debug("policyd: redis failed", "err", err, "mailbox", mailbox, "aborted", aborted, "instance", instance)
 	}
@@ -331,6 +337,14 @@ type rateLog struct {
 
 func newRateLog(interval time.Duration) *rateLog {
 	return &rateLog{interval: interval, now: time.Now, last: map[string]time.Time{}}
+}
+
+// mark starts the interval of kind now: the next allow of kind is false
+// until error_log_interval has passed.
+func (r *rateLog) mark(kind string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last[kind] = r.now()
 }
 
 func (r *rateLog) allow(kind string) bool {
