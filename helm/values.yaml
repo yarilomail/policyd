@@ -27,7 +27,7 @@ admin:
   # Clients need a certificate of the same CA with a role in
   # config.admin_tls_roles (<role>.role.yarilo.internal).
   tls:
-    # The name yarctl pins (YARILO_ADMIN_TLS_SERVER_NAME): the
+    # The name in the certificate that clients pin: the
     # internalTLS.serverName of yarilo, <yarilo release>-internal by default.
     serverName: ""
     # One of three sources of the certificate:
