@@ -96,7 +96,18 @@ config:
   # addresses separated by commas). Needs sql_driver. Empty: the counter key
   # is the recipient address as sent, so each invented address in a domain
   # with a catch-all row makes its own counter; an installation with a
-  # catch-all row must set this query.
+  # catch-all row must set this query. The query of yarilo-postfix, with
+  # bound parameters: the alias row of the address, else the mailbox itself,
+  # else the catch-all of the domain:
+  #   SELECT goto FROM alias WHERE address = %s AND active = '1'
+  #   UNION ALL SELECT username FROM mailbox WHERE username = %s AND active = '1'
+  #   AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = '1')
+  #   UNION ALL SELECT goto FROM alias WHERE address = CONCAT('@', %d) AND active = '1'
+  #   AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = '1')
+  #   AND NOT EXISTS (SELECT 1 FROM mailbox WHERE username = %s AND active = '1')
+  # That is the MySQL text. PostgreSQL and SQLite take the same query with
+  # '@' || %d in place of CONCAT('@', %d): policyd binds %d as a parameter,
+  # and PostgreSQL cannot tell the type of a parameter inside CONCAT.
   alias_sql_query: ""
   alias_max_hops: 5
   # The recipient_delimiter of that relay; empty or one character.

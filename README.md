@@ -48,8 +48,9 @@ whole message when the total goes over the limit. A refusal is
 On the receiving relay policyd counts each recipient at RCPT on the mailbox
 it goes to, and refuses that recipient with `receive_refused_action` when
 the mailbox is over its limit. With `alias_sql_query` (the alias query of
-that relay) policyd follows the aliases: the row of the address, else the
-`@domain` row. The counter key comes from the alias table, never from the
+that relay) policyd follows the aliases: the alias row of the address, else
+the mailbox itself, else the `@domain` row. A mailbox needs no alias row to
+itself. The counter key comes from the user database, never from the
 address the sender wrote alone:
 
 - An alias to several mailboxes counts on its own row with the global
