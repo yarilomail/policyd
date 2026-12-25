@@ -23,6 +23,19 @@ const relayAliasQuery = "SELECT goto FROM alias WHERE address = %s AND active = 
 	" AND NOT EXISTS (SELECT 1 FROM alias WHERE address = %s AND active = '1')" +
 	" AND NOT EXISTS (SELECT 1 FROM mailbox WHERE username = %s AND active = '1')"
 
+// pgAliasQuery is the same query for PostgreSQL and SQLite. policyd binds
+// %d as a parameter, and PostgreSQL cannot tell the type of a parameter
+// inside CONCAT; '@' || %d gives it text.
+var pgAliasQuery = strings.Replace(relayAliasQuery, "CONCAT('@', %d)", "'@' || %d", 1)
+
+// aliasQueryFor is the text of alias_sql_query for driver.
+func aliasQueryFor(driver string) string {
+	if driver == "mysql" {
+		return relayAliasQuery
+	}
+	return pgAliasQuery
+}
+
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // The stand value of alias_sql_query is the relay query, word for word.
@@ -69,8 +82,8 @@ func TestValuesExampleIsTheRelayQuery(t *testing.T) {
 	}
 }
 
-// The parameters bind in this order: the address three times, the domain,
-// the address twice.
+// The parameters bind in this order in both texts: the address three
+// times, the domain, the address twice.
 func TestRelayAliasQueryParameters(t *testing.T) {
 	q, err := ParseQuery("mysql", relayAliasQuery)
 	if err != nil {
@@ -79,59 +92,77 @@ func TestRelayAliasQueryParameters(t *testing.T) {
 	if string(q.order) != "sssdss" || strings.Count(q.text, "?") != 6 {
 		t.Fatalf("order %q, text %q", q.order, q.text)
 	}
+	pq, err := ParseQuery("postgres", pgAliasQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(pq.order) != "sssdss" || !strings.Contains(pq.text, "'@' || $4") || strings.Contains(pq.text, "CONCAT") {
+		t.Fatalf("postgres order %q, text %q", pq.order, pq.text)
+	}
 	if a := q.args("u40@d.test"); fmt.Sprint(a) != "[u40@d.test u40@d.test u40@d.test d.test u40@d.test u40@d.test]" {
 		t.Fatalf("args = %v", a)
 	}
 }
 
-// The four cases of the relay query on each database: an alias to another
-// mailbox, a mailbox with no alias row, a mailbox with an alias row to
-// another address, and an invented address in a domain with a catch-all.
+// The four cases of the alias query on each database, with the text of that
+// database: an alias to another mailbox, a mailbox with no alias row, a
+// mailbox with an alias row to another address, and an invented address in
+// a domain with a catch-all. active = '1' is compared with a numeric and
+// with a boolean active column.
 func TestRelayAliasQueryOnEachDatabase(t *testing.T) {
 	for _, td := range testDBs(t) {
-		sfx := fmt.Sprintf("_%d", time.Now().UnixNano())
-		atab, mtab := "alias"+sfx, "mbx"+sfx
-		name := "VARCHAR(320)"
-		if td.driver == "sqlite" {
-			name = "TEXT"
-		}
-		td.exec("CREATE TABLE " + atab + " (address " + name + " PRIMARY KEY, goto TEXT NOT NULL, active SMALLINT NOT NULL DEFAULT 1)")
-		td.exec("CREATE TABLE " + mtab + " (username " + name + " PRIMARY KEY, active SMALLINT NOT NULL DEFAULT 1)")
-		t.Cleanup(func() {
-			_, _ = td.db.Exec("DROP TABLE " + atab)
-			_, _ = td.db.Exec("DROP TABLE " + mtab)
-		})
-		for _, r := range [][2]string{
-			{"@d.test", "u1@d.test"},     // the catch-all of the domain
-			{"u2@d.test", "u2@d.test"},   // a mailbox with a row to itself
-			{"fwd@d.test", "u2@d.test"},  // an alias to another mailbox
-			{"u3@d.test", "out@d.test"},  // a mailbox with an alias row to another address
-			{"gone@d.test", "u2@d.test"}, // inactive below
-		} {
-			td.exec("INSERT INTO "+atab+" (address, goto) VALUES (?, ?)", r[0], r[1])
-		}
-		td.exec("UPDATE " + atab + " SET active = 0 WHERE address = 'gone@d.test'")
-		for _, m := range []string{"u1@d.test", "u2@d.test", "u3@d.test", "u40@d.test", "out@d.test"} {
-			td.exec("INSERT INTO "+mtab+" (username) VALUES (?)", m)
-		}
-		text := strings.NewReplacer("FROM alias ", "FROM "+atab+" ", "FROM mailbox ", "FROM "+mtab+" ").Replace(relayAliasQuery)
-		q, err := ParseQuery(td.driver, text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := NewAliases(NewAliasSQL(NewSQL(td.db, td.query, 5*time.Second), q), 5, time.Minute,
-			func(err error) { t.Errorf("%s: query error %v", td.driver, err) })
-		for _, tc := range []struct{ rcpt, key, why string }{
-			{"fwd@d.test", "u2@d.test", "an alias to another mailbox counts on that mailbox"},
-			{"u40@d.test", "u40@d.test", "a mailbox with no alias row counts on itself, not on the catch-all"},
-			{"u3@d.test", "out@d.test", "the alias row of a mailbox wins over the mailbox"},
-			{"nobody@d.test", "u1@d.test", "an invented address goes to the catch-all"},
-			{"u2@d.test", "u2@d.test", "a row to itself still works"},
-			{"gone@d.test", "u1@d.test", "an inactive alias is not used"},
-		} {
-			got, err := a.Resolve(context.Background(), tc.rcpt)
-			if err != nil || got.Key != tc.key || got.Several {
-				t.Errorf("%s %s = %+v, %v; want %s: %s", td.driver, tc.rcpt, got, err, tc.key, tc.why)
+		for _, col := range []struct {
+			typ     string
+			on, off any
+		}{{"SMALLINT", 1, 0}, {"BOOLEAN", true, false}} {
+			sfx := fmt.Sprintf("_%d", time.Now().UnixNano())
+			atab, mtab := "alias"+sfx, "mbx"+sfx
+			name := "VARCHAR(320)"
+			if td.driver == "sqlite" {
+				name = "TEXT"
+			}
+			td.exec("CREATE TABLE " + atab + " (address " + name + " PRIMARY KEY, goto TEXT NOT NULL, active " + col.typ + " NOT NULL)")
+			td.exec("CREATE TABLE " + mtab + " (username " + name + " PRIMARY KEY, active " + col.typ + " NOT NULL)")
+			t.Cleanup(func() {
+				_, _ = td.db.Exec("DROP TABLE " + atab)
+				_, _ = td.db.Exec("DROP TABLE " + mtab)
+			})
+			for _, r := range []struct {
+				addr, goTo string
+				active     any
+			}{
+				{"@d.test", "u1@d.test", col.on},      // the catch-all of the domain
+				{"u2@d.test", "u2@d.test", col.on},    // a mailbox with a row to itself
+				{"fwd@d.test", "u2@d.test", col.on},   // an alias to another mailbox
+				{"u3@d.test", "out@d.test", col.on},   // a mailbox with an alias row to another address
+				{"gone@d.test", "u2@d.test", col.off}, // an inactive alias
+			} {
+				td.exec("INSERT INTO "+atab+" (address, goto, active) VALUES (?, ?, ?)", r.addr, r.goTo, r.active)
+			}
+			for _, m := range []string{"u1@d.test", "u2@d.test", "u3@d.test", "u40@d.test", "out@d.test"} {
+				td.exec("INSERT INTO "+mtab+" (username, active) VALUES (?, ?)", m, col.on)
+			}
+			td.exec("INSERT INTO "+mtab+" (username, active) VALUES (?, ?)", "off@d.test", col.off)
+			text := strings.NewReplacer("FROM alias ", "FROM "+atab+" ", "FROM mailbox ", "FROM "+mtab+" ").Replace(aliasQueryFor(td.driver))
+			q, err := ParseQuery(td.driver, text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := NewAliases(NewAliasSQL(NewSQL(td.db, td.query, 5*time.Second), q), 5, time.Minute,
+				func(err error) { t.Errorf("%s %s: query error %v", td.driver, col.typ, err) })
+			for _, tc := range []struct{ rcpt, key, why string }{
+				{"fwd@d.test", "u2@d.test", "an alias to another mailbox counts on that mailbox"},
+				{"u40@d.test", "u40@d.test", "a mailbox with no alias row counts on itself, not on the catch-all"},
+				{"u3@d.test", "out@d.test", "the alias row of a mailbox wins over the mailbox"},
+				{"nobody@d.test", "u1@d.test", "an invented address goes to the catch-all"},
+				{"u2@d.test", "u2@d.test", "a row to itself still works"},
+				{"gone@d.test", "u1@d.test", "an inactive alias is not used"},
+				{"off@d.test", "u1@d.test", "an inactive mailbox is not used"},
+			} {
+				got, err := a.Resolve(context.Background(), tc.rcpt)
+				if err != nil || got.Key != tc.key || got.Several {
+					t.Errorf("%s %s %s = %+v, %v; want %s: %s", td.driver, col.typ, tc.rcpt, got, err, tc.key, tc.why)
+				}
 			}
 		}
 	}
