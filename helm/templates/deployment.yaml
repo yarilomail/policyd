@@ -56,24 +56,6 @@ spec:
                 secretKeyRef:
                   name: {{ include "policyd.adminTokenSecret" . }}
                   key: token
-            # yarctl in this pod: the policyd plane, over the admin port.
-            - name: YARILO_ADMIN_TYPE
-              value: policyd
-            - name: YARILO_API_URL
-              value: {{ printf "https://127.0.0.1:%d" (int .Values.adminPort) | quote }}
-            - name: YARILO_API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "policyd.adminTokenSecret" . }}
-                  key: token
-            - name: YARILO_ADMIN_TLS_CERT
-              value: /etc/policyd-tls/tls.crt
-            - name: YARILO_ADMIN_TLS_KEY
-              value: /etc/policyd-tls/tls.key
-            - name: YARILO_ADMIN_TLS_CA
-              value: /etc/policyd-tls/ca.crt
-            - name: YARILO_ADMIN_TLS_SERVER_NAME
-              value: {{ include "policyd.adminServerName" . | quote }}
             {{- end }}
             {{- with .Values.redis.passwordSecret }}{{ if .name }}
             - name: POLICYD_REDIS_PASSWORD
