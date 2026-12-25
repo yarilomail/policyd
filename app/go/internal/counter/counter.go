@@ -43,7 +43,7 @@ type Counter struct {
 }
 
 // New makes a Counter. prefix is key_prefix; window is the length of the
-// window, at least one millisecond (the configuration checks it); opTimeout
+// window, above 0 (the configuration checks it); opTimeout
 // is redis_op_timeout and bounds each call.
 func New(rdb redis.UniversalClient, prefix, direction string, window, opTimeout time.Duration) *Counter {
 	return &Counter{rdb: rdb, prefix: prefix, direction: direction, window: window, opTimeout: opTimeout, now: time.Now}
@@ -247,15 +247,20 @@ func (c *Counter) Peek(ctx context.Context, mailbox string) (Usage, error) {
 	return Usage{Key: k.count, Used: used, WindowEnd: end(c.now(), d)}, nil
 }
 
-// Reset deletes the count of the current window, only that key, and
-// reports whether there was one. The next message opens a new window.
+// Reset deletes the count of the current window and the flag of its first
+// refusal, in one DEL, and reports whether there was a count. The next
+// message opens a new window, and its first refusal logs at INFO again.
 func (c *Counter) Reset(ctx context.Context, mailbox string) (Usage, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	defer cancel()
 	k := c.keysOf(mailbox)
-	n, err := c.rdb.Del(ctx, k.count).Result()
-	if err != nil {
+	var exists *redis.IntCmd
+	if _, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		exists = p.Exists(ctx, k.count)
+		p.Del(ctx, k.count, k.logged)
+		return nil
+	}); err != nil {
 		return Usage{}, false, fmt.Errorf("counter: del: %w", err)
 	}
-	return Usage{Key: k.count}, n == 1, nil
+	return Usage{Key: k.count}, exists.Val() == 1, nil
 }

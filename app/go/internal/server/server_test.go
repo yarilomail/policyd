@@ -984,8 +984,8 @@ func TestStatusStates(t *testing.T) {
 }
 
 // reset deletes only the key of the current window of the direction asked,
-// on a real Redis: the other direction, other mailboxes and the flag of
-// the first refusal stay.
+// on a real Redis, with the flag of its first refusal: the other
+// direction and other mailboxes stay.
 func TestResetDeletesOnlyTheCurrentWindowOfTheDirection(t *testing.T) {
 	url := os.Getenv("POLICYD_TEST_REDIS")
 	if url == "" {
@@ -1034,7 +1034,7 @@ func TestResetDeletesOnlyTheCurrentWindowOfTheDirection(t *testing.T) {
 		t.Fatalf("reset send = %+v", res)
 	}
 	for name, want := range map[string]bool{"send now": false, "receive now": true, "receive raw": true,
-		"logged": true, "other mailbox": true} {
+		"logged": false, "other mailbox": true} {
 		if exists(name) != want {
 			t.Errorf("after reset send: %s exists %v, want %v", name, !want, want)
 		}

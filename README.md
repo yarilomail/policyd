@@ -91,7 +91,7 @@ connection.
 | Route | Answer |
 |:--|:--|
 | `GET /api/policyd/status?user=A` | both directions of `A` for their current windows: the mailbox, domain and global limits, the level that applies, used, left, state, `window_end` (now plus the remaining lifetime of the counter; `null` when no window is open) and `free_at` (the same time, when the state is `limited`); for receiving also the key `A` counts on after the aliases |
-| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named, and only that key; the next message opens a new window |
+| `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named and the flag of its first refusal; the next message opens a new window |
 | `GET /api/policyd/stats` | the counters of this pod since its start |
 
 The port does not start without TLS. It needs `admin_tls_cert`,

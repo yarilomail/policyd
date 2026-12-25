@@ -139,8 +139,9 @@ var (
 
 // Reset deletes the counter of the current window of user, only for the
 // directions asked: send counts on the login, receive on the mailbox the
-// user resolves to. The other direction and the flag of the first refusal
-// stay; the next message opens a new window.
+// user resolves to. The flag of the first refusal of that direction goes
+// with the count; the other direction stays. The next message opens a new
+// window.
 func (h *Handler) Reset(ctx context.Context, user string, send, receive bool) (ResetResult, error) {
 	login, ok := normalizeLogin(user)
 	if !ok {

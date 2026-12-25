@@ -449,6 +449,9 @@ func TestPeekAndReset(t *testing.T) {
 	if r, _ := c.Add(ctx, "a@b", 1, 10); !r.Allowed || r.Used != 1 {
 		t.Fatalf("add after reset = %+v; want a new window with used 1", r)
 	}
+	if _, _, err := c.Reset(ctx, "a@b"); err != nil {
+		t.Fatal(err)
+	}
 	down := New(redisDown(t), p, "send", hour, 200*time.Millisecond)
 	if _, err := down.Peek(ctx, "a@b"); err == nil {
 		t.Error("peek without Redis: no error")
@@ -603,4 +606,32 @@ func withTTL(v int64) func(redis.UniversalClient, string) {
 
 func noTTL(v int64) func(redis.UniversalClient, string) {
 	return func(rdb redis.UniversalClient, key string) { _ = rdb.Set(context.Background(), key, v, 0).Err() }
+}
+
+// A reset deletes the flag of the first refusal with the count: after it,
+// the mailbox reaches the limit again and that refusal is the first one
+// again, logged at INFO.
+func TestResetClearsTheFirstRefusal(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	c := newC(rdb, prefix(t), hour, fixed(at1030))
+	k := c.keysOf("a@x")
+	_, _ = c.Add(ctx, "a@x", 1, 1)
+	if r, _ := c.Add(ctx, "a@x", 1, 1); r.Allowed || !r.FirstRefusal {
+		t.Fatalf("first refusal = %+v", r)
+	}
+	if _, existed, err := c.Reset(ctx, "a@x"); err != nil || !existed {
+		t.Fatalf("reset = %v, %v", existed, err)
+	}
+	if n, _ := rdb.Exists(ctx, k.count, k.logged).Result(); n != 0 {
+		t.Fatalf("after reset %d of the count and the flag are left, want none", n)
+	}
+	_, _ = c.Add(ctx, "a@x", 1, 1)
+	r, err := c.Add(ctx, "a@x", 1, 1)
+	if err != nil || r.Allowed || !r.FirstRefusal {
+		t.Fatalf("refusal after reset = %+v, %v; want refused and the first refusal", r, err)
+	}
+	if r, _ := c.Check(ctx, "a@x", 1); r.FirstRefusal {
+		t.Fatalf("a later refusal = %+v; want not the first", r)
+	}
 }
