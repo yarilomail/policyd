@@ -41,17 +41,21 @@ EOF
 chmod +x "$tmp/bin/kubectl"
 
 # Source values: each must never reach the output.
-v1=redis-value-1; v2=sentinel-value-2
+v1=redis-value-1; v2=sentinel-value-2; v3=token-value-3
 seed() {
   rm -f "$tmp/state"/*
   jq -n --arg v "$(printf %s "$v1" | base64)" '{data: {"redis-password": $v}}' > "$tmp/state/redis.redis-password.json"
   jq -n --arg v "$(printf %s "$v2" | base64)" --arg u "$(printf sentinel | base64)" \
     '{data: {password: $v, user: $u}}' > "$tmp/state/redis.valkey-sentinel.json"
 }
+seed_token() { # [<release>]: the admin-port token Secret the chart makes
+  jq -n --arg v "$(printf %s "$v3" | base64)" '{data: {token: $v}}' \
+    > "$tmp/state/yarilo-relay.${1:-policyd}-policyd-api-token.json"
+}
 run() { PATH="$tmp/bin:$PATH" FAKE_STATE="$tmp/state" bash "$script" 2>&1; }
 leaks() { # <output>: the source values, base64 forms included, found in it
   local o=$1 n=0 v
-  for v in "$v1" "$v2" "$(printf %s "$v1" | base64)" "$(printf %s "$v2" | base64)"; do
+  for v in "$v1" "$v2" "$v3" "$(printf %s "$v1" | base64)" "$(printf %s "$v2" | base64)" "$(printf %s "$v3" | base64)"; do
     case "$o" in *"$v"*) n=$((n + 1)) ;; esac
   done
   local f="$tmp/state/yarilo-relay.policyd-sql.json"
@@ -79,8 +83,10 @@ want "first run: names and keys only" "$out" "yarilo-relay/policyd-redis-passwor
 yarilo-relay/policyd-redis-sentinel-password: password
 yarilo-relay/policyd-sql: dsn
 db/policyd-db-user: password
+yarilo-sb/policyd-admin-token: skipped, yarilo-relay/policyd-policyd-api-token not found; install policyd, then run again
 no last-applied-configuration annotation on the four Secrets"
 want "first run: no value printed" "$(leaks "$out")" 0
+want "no token source: no copy made" "$([ -f "$tmp/state/yarilo-sb.policyd-admin-token.json" ] && echo yes || echo no)" no
 want "every apply is server-side" "$(grep -E '(^| )apply ' "$tmp/state/calls.log" | grep -vc -- '--server-side' || true)" 0
 want "the copy keeps the value" "$(jq -r '.data.password | @base64d' "$tmp/state/yarilo-relay.policyd-redis-sentinel-password.json")" "$v2"
 want "one password for the DSN and the user" \
@@ -95,6 +101,24 @@ out=$(SENTINEL_SRC_KEY=password run || true)
 want "second run keeps the database password" "$(jq -r '.data.password' "$tmp/state/db.policyd-db-user.json")" "$pw"
 want "second run says kept" "$(echo "$out" | grep -c '(kept)')" 2
 
+seed_token
+out=$(SENTINEL_SRC_KEY=password run || true)
+want "after the install: the token is copied" "$(echo "$out" | tail -2)" "yarilo-sb/policyd-admin-token: token
+no last-applied-configuration annotation on the five Secrets"
+want "after the install: no value printed" "$(leaks "$out")" 0
+want "the token copy keeps the value" "$(jq -r '.data.token | @base64d' "$tmp/state/yarilo-sb.policyd-admin-token.json")" "$v3"
+want "the token copy has only the key token" "$(jq -r '.data | keys | join(",")' "$tmp/state/yarilo-sb.policyd-admin-token.json")" token
+want "the token copy is server-side" "$(grep -E '(^| )apply ' "$tmp/state/calls.log" | grep -vc -- '--server-side' || true)" 0
+want "after the install: the database password is kept" "$(jq -r '.data.password' "$tmp/state/db.policyd-db-user.json")" "$pw"
+
+# A copy left with the annotation while its source is gone: still checked.
+jq '.metadata.annotations = {"kubectl.kubernetes.io/last-applied-configuration": "copy"}' \
+  "$tmp/state/yarilo-sb.policyd-admin-token.json" > "$tmp/x" && mv "$tmp/x" "$tmp/state/yarilo-sb.policyd-admin-token.json"
+rm "$tmp/state/yarilo-relay.policyd-policyd-api-token.json"
+out=$(SENTINEL_SRC_KEY=password run || true)
+want "old token copy with the annotation: stops" "$(echo "$out" | tail -1)" \
+  "FAIL: yarilo-sb/policyd-admin-token: has the last-applied-configuration annotation"
+
 rm "$tmp/state/db.policyd-db-user.json"
 out=$(SENTINEL_SRC_KEY=password run || true)
 want "only one database Secret: stops" "$(echo "$out" | tail -1)" \
@@ -104,6 +128,18 @@ seed
 out=$(SENTINEL_SRC_KEY=password FAKE_FAIL_APPLY=1 run || true)
 want "apply refused: names the step" "$(echo "$out" | tail -1)" "FAIL: policyd-redis-password: kubectl apply"
 want "apply refused: its input is not printed" "$(leaks "$out")" 0
+
+seed
+seed_token other
+out=$(RELEASE=other SENTINEL_SRC_KEY=password run || true)
+want "RELEASE names the token source" "$(echo "$out" | grep -c '^yarilo-sb/policyd-admin-token: token$')" 1
+
+seed
+jq -n --arg v "$(printf %s "$v3" | base64)" '{data: {other: $v}}' > "$tmp/state/yarilo-relay.policyd-policyd-api-token.json"
+out=$(SENTINEL_SRC_KEY=password run || true)
+want "token source without the key token: stops" "$(echo "$out" | tail -1)" \
+  "FAIL: policyd-admin-token: yarilo-relay/policyd-policyd-api-token has no key token"
+want "token source without the key token: no value printed" "$(leaks "$out")" 0
 
 seed
 SENTINEL_SRC_KEY=password run > /dev/null || true
