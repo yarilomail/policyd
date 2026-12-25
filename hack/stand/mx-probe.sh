@@ -15,8 +15,13 @@
 #   KUBECONFIG=<kubeconfig of the stand> bash hack/stand/mx-probe.sh <recipient> <expected RCPT code> [marker]
 #
 # The script prints the SMTP replies and exits 0 when the reply to RCPT TO
-# starts with the expected code (250 or 450), 1 when it does not. No password
-# or Secret is used.
+# starts with the expected code (250 or 450), 1 when it does not, 2 on a wrong
+# argument and 3 when the transcript does not start with the 220 greeting. No
+# password or Secret is used.
+#
+# kubectl run -i attaches to the pod after it starts, and output written
+# before that is lost. So the pod writes the replies to a file and prints the
+# file at the end, when kubectl is attached.
 set -euo pipefail
 
 rcpt=${1:?recipient}
@@ -46,7 +51,8 @@ set -e
   sleep 1; printf 'Subject: $marker\r\nFrom: <$from>\r\nTo: <$rcpt>\r\n\r\n$marker\r\n.\r\n'
   sleep 2; printf 'QUIT\r\n'
   sleep 1
-} | nc -w 20 $host $port
+} | nc -w 20 $host $port > /tmp/replies || true
+cat /tmp/replies
 EOF
 )
 
@@ -55,8 +61,13 @@ out=$(kubectl -n "$ns" run "$pod" --rm -i --restart=Never --quiet \
 	--command -- sh -c "$script" </dev/null) || true
 printf '%s\n' "$out" | tr -d '\r'
 
-# Replies in order: greeting, EHLO (multi-line), MAIL, RCPT, ...
-# The RCPT reply is the second single-line reply after the EHLO block.
-rcpt_reply=$(printf '%s\n' "$out" | tr -d '\r' | grep -E '^[0-9]{3} ' | sed -n 4p)
+# Final reply lines in order: greeting, EHLO, MAIL, RCPT, ... Without the
+# greeting first the count is off, and the script does not guess.
+finals=$(printf '%s\n' "$out" | tr -d '\r' | grep -E '^[0-9]{3} ' || true)
+case "$(printf '%s\n' "$finals" | sed -n 1p)" in
+220\ *) ;;
+*) echo "marker=$marker rcpt_reply=none: transcript does not start with the 220 greeting"; exit 3 ;;
+esac
+rcpt_reply=$(printf '%s\n' "$finals" | sed -n 4p)
 echo "marker=$marker rcpt_reply=${rcpt_reply:-none}"
 case "$rcpt_reply" in "$want "*) exit 0 ;; *) exit 1 ;; esac
