@@ -19,6 +19,9 @@ const (
 	colReceiveMailbox = "policyd_receive_mailbox"
 	colSendDomain     = "policyd_send_domain"
 	colReceiveDomain  = "policyd_receive_domain"
+	// colSendBlocked is optional: a query that does not return it blocks
+	// nobody.
+	colSendBlocked = "policyd_send_blocked"
 )
 
 var columns = []string{colEnabled, colSendMailbox, colReceiveMailbox, colSendDomain, colReceiveDomain}
@@ -40,6 +43,8 @@ type Row struct {
 	ReceiveMailbox Value
 	SendDomain     Value
 	ReceiveDomain  Value
+	// SendBlocked is policyd_send_blocked: any number but 0 blocks sending.
+	SendBlocked Value
 }
 
 // Query is a query with %s (the address) and %d (its domain) turned into the
@@ -177,15 +182,35 @@ func (s *SQL) Lookup(ctx context.Context, addr string) (Row, error) {
 		}
 		*f.v = v
 	}
+	if i, ok := at[colSendBlocked]; ok {
+		n, set, err := toInt(raw[i])
+		if err != nil {
+			return Row{}, fmt.Errorf("limits_sql_query column %s: %w", colSendBlocked, err)
+		}
+		r.SendBlocked = Value{N: n, Set: set}
+	}
 	return r, rows.Err()
 }
 
-// toValue reads an integer column as each driver gives it.
+// toValue reads a limit column: an integer of 0 or more.
 func toValue(x any) (Value, error) {
+	n, set, err := toInt(x)
+	if err != nil || !set {
+		return Value{}, err
+	}
+	if n < 0 {
+		return Value{}, fmt.Errorf("%d is below 0", n)
+	}
+	return Value{N: n, Set: true}, nil
+}
+
+// toInt reads an integer column as each driver gives it; set is false for
+// NULL.
+func toInt(x any) (int64, bool, error) {
 	var n int64
 	switch v := x.(type) {
 	case nil:
-		return Value{}, nil
+		return 0, false, nil
 	case int64:
 		n = v
 	case int32:
@@ -199,20 +224,17 @@ func toValue(x any) (Value, error) {
 	case []byte:
 		p, err := strconv.ParseInt(string(v), 10, 64)
 		if err != nil {
-			return Value{}, fmt.Errorf("%q is not an integer", v)
+			return 0, false, fmt.Errorf("%q is not an integer", v)
 		}
 		n = p
 	case string:
 		p, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			return Value{}, fmt.Errorf("%q is not an integer", v)
+			return 0, false, fmt.Errorf("%q is not an integer", v)
 		}
 		n = p
 	default:
-		return Value{}, fmt.Errorf("type %T is not an integer", x)
+		return 0, false, fmt.Errorf("type %T is not an integer", x)
 	}
-	if n < 0 {
-		return Value{}, fmt.Errorf("%d is below 0", n)
-	}
-	return Value{N: n, Set: true}, nil
+	return n, true, nil
 }

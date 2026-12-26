@@ -22,6 +22,9 @@ type Decision struct {
 	// Enabled is false when the mailbox is outside the limits
 	// (limits_enabled = 0).
 	Enabled bool
+	// Blocked is true when the mailbox may not send at all
+	// (policyd_send_blocked); it wins over Enabled. Send only.
+	Blocked bool
 	Limit   int64 // 0 is no limit
 	Level   string
 	// Err is the error of the query. With a known answer of the address the
@@ -65,15 +68,16 @@ var (
 
 // Send returns the sending limit of mailbox.
 func (r *Resolver) Send(ctx context.Context, mailbox string) Decision {
-	return r.decide(ctx, mailbox, r.sendLimit, pinAlways, func(row Row) (Value, Value) { return row.SendMailbox, row.SendDomain })
+	return r.decide(ctx, mailbox, r.sendLimit, pinAlways, func(row Row) (Value, Value) { return row.SendMailbox, row.SendDomain },
+		func(row Row) bool { return row.SendBlocked.Set && row.SendBlocked.N != 0 })
 }
 
 // Receive returns the receiving limit of mailbox.
 func (r *Resolver) Receive(ctx context.Context, mailbox string) Decision {
-	return r.decide(ctx, mailbox, r.receiveLimit, pinMailboxRow, func(row Row) (Value, Value) { return row.ReceiveMailbox, row.ReceiveDomain })
+	return r.decide(ctx, mailbox, r.receiveLimit, pinMailboxRow, func(row Row) (Value, Value) { return row.ReceiveMailbox, row.ReceiveDomain }, nil)
 }
 
-func (r *Resolver) decide(ctx context.Context, mailbox string, global int64, pin func(Row) bool, levels func(Row) (Value, Value)) Decision {
+func (r *Resolver) decide(ctx context.Context, mailbox string, global int64, pin func(Row) bool, levels func(Row) (Value, Value), blocked func(Row) bool) Decision {
 	if r.src == nil {
 		return Decision{Enabled: true, Limit: global, Level: LevelGlobal, Global: global}
 	}
@@ -84,6 +88,7 @@ func (r *Resolver) decide(ctx context.Context, mailbox string, global int64, pin
 	row := e.v
 	mb, dom := levels(row)
 	d := Decision{Enabled: !row.Enabled.Set || row.Enabled.N != 0, Err: err, Cached: cached, Mailbox: mb, Domain: dom, Global: global}
+	d.Blocked = blocked != nil && blocked(row)
 	switch {
 	case mb.Set:
 		d.Limit, d.Level = mb.N, LevelMailbox

@@ -84,6 +84,9 @@ type Config struct {
 	DeferAction          string `yaml:"defer_action"`
 	SendRefusedAction    string `yaml:"send_refused_action"`
 	ReceiveRefusedAction string `yaml:"receive_refused_action"`
+	// SendBlockedAction answers a mailbox that may not send
+	// (policyd_send_blocked): a 4xx or a 5xx code.
+	SendBlockedAction string `yaml:"send_blocked_action"`
 
 	RequestMaxBytes      int      `yaml:"request_max_bytes"`
 	RequestMaxAttributes int      `yaml:"request_max_attributes"`
@@ -138,6 +141,7 @@ func Defaults() Config {
 		DeferAction:              "451 4.3.0 Rate limit service unavailable",
 		SendRefusedAction:        "450 4.7.1 Sending limit reached, try again later",
 		ReceiveRefusedAction:     "450 4.7.1 Receiving limit reached, try again later",
+		SendBlockedAction:        "554 5.7.1 Sending is disabled for this mailbox, contact the administrator",
 		RequestMaxBytes:          65536,
 		RequestMaxAttributes:     100,
 		ConnIdleTimeout:          Duration(330 * time.Second),
@@ -216,7 +220,10 @@ func expandSecret(key, v string) (string, error) {
 	return os.Getenv(m[1]), nil
 }
 
-var actionCode = regexp.MustCompile(`^4[0-9]{2} `)
+var (
+	actionCode        = regexp.MustCompile(`^4[0-9]{2} `)
+	blockedActionCode = regexp.MustCompile(`^[45][0-9]{2} `)
+)
 
 // Check refuses a configuration policyd cannot run with. Each message names
 // the keys it is about.
@@ -279,6 +286,12 @@ func (c Config) Check() error {
 		if strings.ContainsAny(a.v, "\r\n") {
 			add("%s must be one line", a.key)
 		}
+	}
+	if !blockedActionCode.MatchString(c.SendBlockedAction) {
+		add("send_blocked_action %q must start with a 4xx or a 5xx code and a space", c.SendBlockedAction)
+	}
+	if strings.ContainsAny(c.SendBlockedAction, "\r\n") {
+		add("send_blocked_action must be one line")
 	}
 	if c.RequestMaxBytes < 4096 {
 		add("request_max_bytes %d: want 4096 or more", c.RequestMaxBytes)
