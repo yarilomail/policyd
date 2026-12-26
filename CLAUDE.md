@@ -23,6 +23,9 @@ Rules for anyone who changes this repository, people and agents alike.
   out of the notes, and `ci:` commits are left out on purpose. A security fix
   carries a `SECURITY:` paragraph in its body, and the notes then list it
   under Security.
+  The CI job Commit subjects checks every commit of a pull request into
+  `develop` against this rule (`hack/ci/commit-subjects.sh`); merge commits
+  are not checked.
 
 ## Issue labels
 

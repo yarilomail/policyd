@@ -57,6 +57,29 @@ jobs:
           fi
           echo "code=true" >> "$GITHUB_OUTPUT"
 
+  # The release notes are built from commit subjects (cliff.toml): a pull
+  # request into develop carries only subjects of the rule in CLAUDE.md.
+  commits:
+    name: Commit subjects
+    if: github.event_name == 'pull_request' && github.base_ref == 'develop'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: The check on a throwaway repository
+        run: bash hack/ci/commit-subjects_test.sh
+
+      - name: The commits of this pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash hack/ci/commit-subjects.sh "${BASE_SHA}..${HEAD_SHA}"
+
   lint:
     name: Lint
     needs: [changes]
