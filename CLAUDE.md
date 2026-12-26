@@ -15,6 +15,17 @@ Rules for anyone who changes this repository, people and agents alike.
 - No attribution of any tool or assistant in commit messages, pull request
   descriptions, code or documentation: no `Co-Authored-By`, no "Generated
   with" lines.
+- Commit subjects are conventional commits: `<type>(<area>): <change>`, with
+  the type one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `chore`,
+  `ci`, for example `feat(limits): a receiving limit with aliases`. The area
+  is optional. The release notes are built from these subjects by
+  `cliff.toml`, the same file as in yarilo: a subject without a type is left
+  out of the notes, and `ci:` commits are left out on purpose. A security fix
+  carries a `SECURITY:` paragraph in its body, and the notes then list it
+  under Security.
+  The CI job Commit subjects checks every commit of a pull request into
+  `develop` against this rule (`hack/ci/commit-subjects.sh`); merge commits
+  are not checked.
 
 ## Issue labels
 
