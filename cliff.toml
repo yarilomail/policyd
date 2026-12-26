@@ -1,34 +1,32 @@
+# Commit subjects here are "<area>: <change>" or a plain sentence, not
+# conventional commits: every subject is kept, and only tooling is left out.
 [changelog]
 header = ""
 body = """
 {% for group, commits in commits | group_by(attribute="group") %}\
-## {{ group }}
+## {{ group | striptags | trim }}
 {% for commit in commits %}\
-- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}
+- {{ commit.message | split(pat="\n") | first | trim }} ({{ commit.id | truncate(length=8, end="") }})
 {% endfor %}
 {% endfor %}
 """
 trim = true
 
 [git]
-conventional_commits = true
-filter_unconventional = true
+conventional_commits = false
+filter_unconventional = false
 split_commits = false
 commit_parsers = [
-  { message = "^Merge (pull request|branch)", skip = true },
-  { message = "^ci: update .* image tag", skip = true },
-  { message = "^ci:", skip = true },
+  { message = "^Merge ", skip = true },
   { message = "\\[skip ci\\]", skip = true },
-  { message = "^feat", group = "Features" },
-  { message = "^fix", group = "Bug Fixes" },
-  { message = "^docs", group = "Documentation" },
-  { message = "^refactor", group = "Refactoring" },
-  { message = "^perf", group = "Performance" },
-  { message = "^test", group = "Tests" },
-  { message = "^ci", group = "CI/CD" },
-  { message = "^chore", group = "Chores" },
+  { message = "^Release [0-9]", skip = true },
+  { message = "^Revert ", skip = true },
+  { message = "^(?i)(ci|ci/cd|ci changes|secret scan|stand|stand values|test)[: ]", skip = true },
+  { message = "^(?i)fix:", group = "<!-- 1 -->Fixes" },
+  { message = "^(?i)chart:", group = "<!-- 2 -->Chart" },
+  { message = ".*", group = "<!-- 0 -->Changes" },
 ]
-filter_commits = true
+filter_commits = false
 tag_pattern = "v[0-9]*"
 topo_order = false
 sort_commits = "oldest"
