@@ -25,6 +25,7 @@ func TestDefaultsAreTheDecidedValues(t *testing.T) {
 		c.ReceiveLimit != 1000 || c.AliasMaxHops != 5 || c.RecipientDelimiter != "" || c.AliasSQLQuery != "" ||
 		c.ReceiveRefusedAction != "450 4.7.1 Receiving limit reached, try again later" ||
 		c.SendRefusedAction != "450 4.7.1 Sending limit reached, try again later" ||
+		c.SendBlockedAction != "554 5.7.1 Sending is disabled for this mailbox, contact the administrator" ||
 		c.DeferAction != "451 4.3.0 Rate limit service unavailable" {
 		t.Fatalf("defaults = %+v", c)
 	}
@@ -74,6 +75,10 @@ func TestChecksNameTheirKey(t *testing.T) {
 		{"defer_action: \"DEFER later\"\n", "defer_action"},
 		{"send_refused_action: \"550 5.7.1 no\"\n", "send_refused_action"},
 		{"send_refused_action: \"450 4.7.1 a\\nb\"\n", "send_refused_action"},
+		{"send_blocked_action: \"250 2.0.0 ok\"\n", "send_blocked_action"},
+		{"send_blocked_action: \"554\"\n", "send_blocked_action"},
+		{"send_blocked_action: \"\"\n", "send_blocked_action"},
+		{"send_blocked_action: \"554 5.7.1 a\\nb\"\n", "send_blocked_action"},
 		{"request_max_bytes: 4095\n", "request_max_bytes"},
 		{"request_max_attributes: 39\n", "request_max_attributes"},
 		{"conn_idle_timeout: 0s\n", "conn_idle_timeout"},
@@ -261,6 +266,17 @@ func TestLogLevels(t *testing.T) {
 		c, err := Parse([]byte(minimal + "log_level: " + v + "\n"))
 		if err != nil || c.SlogLevel() != want {
 			t.Errorf("log_level %s = %v, %v; want %v", v, c.SlogLevel(), err, want)
+		}
+	}
+}
+
+// send_blocked_action may be a permanent refusal; the other actions stay
+// 4xx only.
+func TestSendBlockedActionTakesA4xxOrA5xx(t *testing.T) {
+	for _, v := range []string{"554 5.7.1 Sending is disabled", "550 5.7.1 no", "450 4.7.1 later"} {
+		c, err := Parse([]byte(minimal + "send_blocked_action: \"" + v + "\"\n"))
+		if err != nil || c.SendBlockedAction != v {
+			t.Errorf("%q: %v, %q", v, err, c.SendBlockedAction)
 		}
 	}
 }

@@ -32,8 +32,9 @@ type DirectionStatus struct {
 	Limit   int64  `json:"limit"` // 0: no limit
 	Used    int64  `json:"used"`
 	Left    *int64 `json:"left"` // null: no limit
-	// State is ok, limited, exempt (limits_enabled = 0), unlimited, or
-	// unknown (the alias answer is not known: the recipient is not counted).
+	// State is ok, limited, exempt (limits_enabled = 0), unlimited, blocked
+	// (send only: policyd_send_blocked), or unknown (the alias answer is not
+	// known: the recipient is not counted).
 	State string `json:"state"`
 	// WindowEnd is the end of the current window of this direction: now plus
 	// the remaining lifetime of its counter. null: no window is open.
@@ -100,6 +101,8 @@ func (h *Handler) directionStatus(ctx context.Context, c Counter, key string, d 
 		s.Error = d.Err.Error()
 	}
 	switch {
+	case d.Blocked:
+		s.State = "blocked"
 	case !d.Enabled:
 		s.State = "exempt"
 	case d.Limit == 0:

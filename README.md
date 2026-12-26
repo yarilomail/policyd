@@ -23,7 +23,7 @@ repository. The chart is in the GitHub container registry and has a cosign
 signature:
 
 ```sh
-helm upgrade --install policyd oci://ghcr.io/yarilomail/charts/policyd --version 0.1.0 -n mail -f values.yaml
+helm upgrade --install policyd oci://ghcr.io/yarilomail/charts/policyd --version 0.1.1 -n mail -f values.yaml
 ```
 
 Your `values.yaml` must set these keys:
@@ -40,7 +40,7 @@ sets only these keys. All other keys have their defaults. The image is
 To verify the signature of the chart:
 
 ```sh
-cosign verify ghcr.io/yarilomail/charts/policyd:0.1.0 \
+cosign verify ghcr.io/yarilomail/charts/policyd:0.1.1 \
   --certificate-identity https://github.com/yarilomail/policyd/.github/workflows/ci.yaml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -114,6 +114,21 @@ limit. `policyd_enabled` = 0 puts the mailbox outside the limits. Use a
 database user that can only read. policyd starts without a database
 connection.
 
+The query can also return `policyd_send_blocked`. This column stops all
+sending of one mailbox. If the column is absent, NULL or 0, the mailbox is
+not blocked. Any other number blocks it. A blocked mailbox gets
+`send_blocked_action` (default `554 5.7.1 Sending is disabled for this
+mailbox, contact the administrator`) at RCPT and at the end of the message.
+policyd does this check first, before the limits and before Redis. Thus the
+block stays in effect while Redis is not available, and it applies also
+when `policyd_enabled` is 0. `send_blocked_action` must start with a 4xx or
+a 5xx code; the other actions take a 4xx code only. The row comes through
+the same cache as the limits: a block and its removal take effect on each
+pod within `sql_cache_ttl`. While the database does not answer, policyd
+uses the last row it knows. The block does not change receiving or logins.
+Mail that Sieve sends (a vacation reply, a redirect) does not go through
+policyd, so the block does not stop it.
+
 ## Log
 
 Each line is one JSON object on standard output, with `time`, `level` and
@@ -121,7 +136,8 @@ Each line is one JSON object on standard output, with `time`, `level` and
 `log_level` sets the lowest level that policyd writes: `debug`, `info`
 (default), `warn` or `error`.
 
-- INFO: each refusal by a limit, one line for each refused request. A
+- INFO: each refusal by a limit and each request of a blocked mailbox, one
+  line for each request. A
   change of the Redis master is also INFO. When Redis answers again after a
   failure, policyd writes one INFO line.
 - Debug: one line for each other decision. This includes the RCPT check of
@@ -136,13 +152,15 @@ A decision line has `msg` `policyd: decision` and these fields: `direction`,
 `sasl_username`, `client_address`, `queue_id`, `instance`. When the limit is
 known, the line also has `limit` and `level` (`mailbox`, `domain` or
 `global`). When Redis answered, the line also has `used`, `left` and
-`window_end`. The values of `result` are `refused`, `allowed`, `exempt`,
-`unlimited`, `error`, `unauthenticated` and `misconfigured`.
+`window_end`. The values of `result` are `refused`, `blocked`, `allowed`,
+`exempt`, `unlimited`, `error`, `unauthenticated` and `misconfigured`. The
+same values are the `result` label of `yarilo_policyd_requests_total`.
 
 Examples, one for each result:
 
 ```json
 {"time":"2026-12-25T17:05:12.4Z","level":"INFO","msg":"policyd: decision","direction":"send","protocol_state":"END-OF-MESSAGE","result":"refused","mailbox":"u41@d00001.test","recipient":"","sasl_username":"u41@d00001.test","client_address":"10.1.4.7","queue_id":"3F2A1286CFB","instance":"9c.6770a1b2.4e21.0","limit":3,"level":"mailbox","used":3,"left":0,"window_end":"2026-12-25T17:58:40Z"}
+{"time":"2026-12-26T09:12:40.2Z","level":"INFO","msg":"policyd: decision","direction":"send","protocol_state":"RCPT","result":"blocked","mailbox":"u43@d00001.test","recipient":"u2@d00001.test","sasl_username":"u43@d00001.test","client_address":"10.1.4.7","queue_id":"","instance":"9c.6770a1b6.4e26.0"}
 {"time":"2026-12-25T17:05:10.1Z","level":"DEBUG","msg":"policyd: decision","direction":"receive","protocol_state":"RCPT","result":"allowed","mailbox":"u40@d00001.test","recipient":"limit40@d00001.test","sasl_username":"","client_address":"203.0.113.7","queue_id":"","instance":"a1.6770a1b0.1b2.0","limit":3,"level":"mailbox","used":1,"left":2,"window_end":"2026-12-25T18:05:10Z"}
 {"time":"2026-12-25T17:05:11.0Z","level":"DEBUG","msg":"policyd: decision","direction":"send","protocol_state":"RCPT","result":"exempt","mailbox":"noc@d00001.test","recipient":"u2@d00001.test","sasl_username":"noc@d00001.test","client_address":"10.1.4.7","queue_id":"","instance":"9c.6770a1b1.4e22.0"}
 {"time":"2026-12-25T17:05:11.3Z","level":"DEBUG","msg":"policyd: decision","direction":"receive","protocol_state":"RCPT","result":"unlimited","mailbox":"postmaster@d00001.test","recipient":"postmaster@d00001.test","sasl_username":"","client_address":"203.0.113.7","queue_id":"","instance":"a1.6770a1b1.1b3.0","limit":0,"level":"mailbox"}
@@ -157,7 +175,7 @@ Examples, one for each result:
 
 | Route | Answer |
 |:--|:--|
-| `GET /api/policyd/status?user=A` | both directions of `A` for their current windows: the mailbox, domain and global limits, the level that applies, used, left, state, `window_end` (now plus the remaining lifetime of the counter; `null` when no window is open) and `free_at` (the same time, when the state is `limited`); for receiving also the key `A` counts on after the aliases |
+| `GET /api/policyd/status?user=A` | both directions of `A` for their current windows: the mailbox, domain and global limits, the level that applies, used, left, state (`blocked` for sending when `policyd_send_blocked` is set), `window_end` (now plus the remaining lifetime of the counter; `null` when no window is open) and `free_at` (the same time, when the state is `limited`); for receiving also the key `A` counts on after the aliases |
 | `POST /api/policyd/reset` `{"user": A, "send": bool, "receive": bool}` | deletes the counter of the current window of each direction named; the next message opens a new window |
 | `GET /api/policyd/stats` | the counters of this pod since its start |
 
