@@ -23,7 +23,7 @@ repository. The chart is in the GitHub container registry and has a cosign
 signature:
 
 ```sh
-helm upgrade --install policyd oci://ghcr.io/yarilomail/charts/policyd --version 0.1.0 -n mail -f values.yaml
+helm upgrade --install policyd oci://ghcr.io/yarilomail/charts/policyd --version 0.1.1 -n mail -f values.yaml
 ```
 
 Your `values.yaml` must set these keys:
@@ -40,7 +40,7 @@ sets only these keys. All other keys have their defaults. The image is
 To verify the signature of the chart:
 
 ```sh
-cosign verify ghcr.io/yarilomail/charts/policyd:0.1.0 \
+cosign verify ghcr.io/yarilomail/charts/policyd:0.1.1 \
   --certificate-identity https://github.com/yarilomail/policyd/.github/workflows/ci.yaml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
